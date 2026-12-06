@@ -19,6 +19,27 @@ python3 -m desk demo all --stub
 
 `DESK_OUTBOUND_TOKEN` 只在 `desk/approval.py` 的 `execute_send` 里读。留空时用进程内占位符。沙箱子进程拿不到它。
 
+## 观察页
+
+日志是跑完再读的。观察页把同一场 `data/` 摊开，大约每秒刷新。它不跑 worker，也不叫模型。
+
+```bash
+python3 -m desk dashboard
+```
+
+浏览器打开 http://127.0.0.1:8765 。再开一个终端跑 `python3 -m desk demo all --stub`，或只跑一场。每次分流写在 `data/<场>/observe.jsonl`，页面读它，也读地块、inbox、定时器、outbox 和送达记录。
+
+每场的时间线按发生顺序留着。
+
+- A `burst`：两条 `react`。第一条模型调用大于 0，outbox 是发给老张。后到的那句是下一条。
+- B `quiet`：`react`，模型调用大于 0，结果是保持沉默。给老张的消息是 0 条。
+- C `notify`：第一次 `react` 并发出消息。同一预报再来是 `skip`，模型调用 0。
+- D `defer`：先是请求批准，宿主送达 0。浇水那句是旁边的 `react`。批准之后 `resume`，宿主送达变成 1。
+- E `crash`：恢复之后有一条 `replay`，模型调用 0。同一句 outbox 仍然是 1 条。
+- F `timer`：先有一条 tick 未到期、写入 0。到期的 tick 才写入。接着 `rule_remind`，模型调用 0。再说一次是 `skip`。
+- G `nomodel`：tick 把事件写入 inbox。分流是 `skip`，模型调用 0，没有新消息。
+- H `sandbox`：沙箱结果是用药 40 毫升、兑水 60 升，环境变量只有 `LANG` 和 `PATH`。这一条是请求批准，宿主送达 0。下一条 `resume` 之后，宿主才送达 1 条。凭据不出现在页面上。
+
 ## 八件事
 
 每场结束有一行「要看的」。`[名字] 通过` 只表示这些观察成立。
@@ -142,6 +163,8 @@ desk/approval.py      批准后才发送
 desk/outbox.py        给老张的消息
 desk/memory.py        指针
 desk/world.py         这一块番茄地
+desk/observe.py       把分流和沙箱记进 data/
+desk/dashboard.py     本机观察页
 article.md            对着演示写的索引
 ```
 
