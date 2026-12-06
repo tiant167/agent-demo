@@ -6,7 +6,7 @@ import json
 import urllib.request
 
 from desk.dashboard import open_server
-from desk.scenarios import scenario_nomodel, scenario_sandbox, scenario_timer
+from desk.scenarios import scenario_defer, scenario_nomodel, scenario_sandbox, scenario_timer
 
 SECRETS = (
     "secret-token-not-for-sandbox",
@@ -58,9 +58,10 @@ def test_dashboard_surfaces_routes_that_do_not_call_the_model(tmp_path):
     assert 'data-shape="rule_remind" data-outcome="message" data-model-calls="0"' in html
 
 
-def test_dashboard_surfaces_sandbox_approval_and_host_send(tmp_path, monkeypatch):
+def test_dashboard_surfaces_host_tool_and_docker_sandbox(tmp_path, monkeypatch):
     monkeypatch.setenv("DESK_OUTBOUND_TOKEN", "secret-token-not-for-sandbox")
     monkeypatch.setenv("OPENAI_API_KEY", "secret-api-key-not-for-sandbox")
+    scenario_defer(tmp_path / "data" / "defer", mode="stub")
     scenario_sandbox(tmp_path / "data" / "sandbox", mode="stub")
     server = open_server(tmp_path)
     try:
@@ -69,34 +70,42 @@ def test_dashboard_surfaces_sandbox_approval_and_host_send(tmp_path, monkeypatch
     finally:
         _stop(server)
 
-    scene = _scene(json.loads(raw), "sandbox")
-    wakes = [event for event in scene["trace"] if event["kind"] == "wake"]
-    approval = next(event for event in wakes if event["outcome"] == "approval")
-    resume = next(event for event in wakes if event["shape"] == "resume")
-    sandbox = approval["sandbox"]
-    assert approval["shape"] == "react"
-    assert approval["model_calls"] >= 1
-    assert approval["delivered_count"] == 0
-    assert sandbox["product_ml"] == 40.0
-    assert sandbox["water_l"] == 60.0
+    board = json.loads(raw)
+    defer = _scene(board, "defer")
+    dosage = next(
+        tool
+        for event in defer["trace"]
+        if event.get("kind") == "wake"
+        for tool in event.get("host_tools") or []
+        if tool.get("name") == "calc_dosage"
+    )
+    assert dosage["where"] == "host"
+    assert dosage["product_ml"] == 40.0
+    assert dosage["water_l"] == 60.0
+    assert any(event.get("shape") == "resume" and event.get("delivered_count") == 1 for event in defer["trace"])
+    assert 'data-where="host" data-tool="calc_dosage"' in html
+
+    scene = _scene(board, "sandbox")
+    assert any(event.get("kind") == "archive" and event.get("where") == "host" and event.get("appended") for event in scene["trace"])
+    assert any(row.get("date") == "2026-12-06" for row in scene["archive"])
+    wake = next(event for event in scene["trace"] if event.get("sandbox"))
+    sandbox = wake["sandbox"]
+    assert wake["delivered_count"] == 0
+    assert wake.get("host_tools") == []
+    assert sandbox["runner"] == "stub"
+    assert sandbox["intended"] == "docker"
+    assert sandbox["network"] == "none"
+    assert sandbox["script_from"] == "model"
     assert sandbox["env_keys"] == ["LANG", "PATH"]
     assert sandbox["credentials_present"] is False
-    assert "DESK_OUTBOUND_TOKEN" not in sandbox["env_keys"]
-    assert "OPENAI_API_KEY" not in sandbox["env_keys"]
-    assert resume["delivered_count"] == 1
-    assert resume["model_calls"] >= 1
-    assert len(scene["delivered"]) == 1
-    assert any(row["status"] == "awaiting_approval" for row in scene["sessions"]) is False
-
-    marker = (
-        f'data-shape="react" data-outcome="approval" data-model-calls="{approval["model_calls"]}" '
-        f'data-delivered="0" data-env="LANG,PATH"'
-    )
-    assert marker in html
-    assert 'data-shape="resume"' in html
-    assert 'data-delivered="1"' in html
-    assert "用药 40.0 毫升" in html
-    assert "兑水 60.0 升" in html
+    assert sandbox["rainy_days"] == 4
+    assert sandbox["rain_mm"] == 40.0
+    assert any(row.get("kind") == "message" and "下雨 4 天" in row.get("body", "") for row in scene["outbox"])
+    assert scene["delivered"] == []
+    assert 'data-kind="archive" data-where="host"' in html
+    assert 'data-runner="stub"' in html
+    assert 'data-network="none"' in html
+    assert 'data-env="LANG,PATH"' in html
     blob = raw + html + (tmp_path / "data" / "sandbox" / "observe.jsonl").read_text(encoding="utf-8")
     for secret in SECRETS:
         assert secret not in blob

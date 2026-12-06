@@ -7,7 +7,6 @@ from pathlib import Path
 
 from desk.inbox import SCHEDULE_DUE, USER_MESSAGE, claim_batch, counts, enqueue
 from desk.outbox import MESSAGE, by_kind
-from desk.sandbox import dosage_source, run_calc
 from desk.scenarios import (
     scenario_burst,
     scenario_crash,
@@ -73,28 +72,11 @@ def test_repeat_forecast_does_not_call_the_model(tmp_path: Path):
     assert report == {"model_calls": 0, "messages": 0, "shape": "skip"}
 
 
-def test_sandbox_math_is_separated_from_approval(tmp_path, monkeypatch):
+def test_host_dosage_is_not_a_sandbox(tmp_path, monkeypatch):
     monkeypatch.setenv("DESK_OUTBOUND_TOKEN", "secret-token-not-for-sandbox")
-    monkeypatch.setenv("OPENAI_API_KEY", "secret-api-key-not-for-sandbox")
-    report = scenario_sandbox(tmp_path / "sandbox", mode="stub")
-    assert report["product_ml"] == 40.0
-    assert report["water_l"] == 60.0
-    assert "DESK_OUTBOUND_TOKEN" not in report["env_keys"]
-    assert "OPENAI_API_KEY" not in report["env_keys"]
+    report = scenario_defer(tmp_path / "defer-dosage", mode="stub")
     assert report["delivered"] == 1
-    blob = json.dumps(report["env_keys"])
-    assert "secret-token-not-for-sandbox" not in blob
-    assert "secret-api-key-not-for-sandbox" not in blob
-
-
-def test_sandbox_process_strips_secrets(monkeypatch):
-    monkeypatch.setenv("DESK_OUTBOUND_TOKEN", "secret-token-not-for-sandbox")
-    monkeypatch.setenv("OPENAI_API_KEY", "secret-api-key-not-for-sandbox")
-    result = run_calc(dosage_source(2, 1500, 30))
-    assert result["product_ml"] == 40.0
-    assert result["water_l"] == 60.0
-    assert "DESK_OUTBOUND_TOKEN" not in result["env_keys"]
-    assert "OPENAI_API_KEY" not in result["env_keys"]
+    assert report["leaked"] is False
 
 
 def test_future_timer_stays_out_of_the_inbox(tmp_path: Path):

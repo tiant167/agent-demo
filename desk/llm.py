@@ -9,6 +9,24 @@ import urllib.request
 import uuid
 
 
+ANALYSIS_SOURCE = """import json, os
+rows = []
+with open("weather.jsonl", encoding="utf-8") as handle:
+    for line in handle:
+        line = line.strip()
+        if line:
+            rows.append(json.loads(line))
+rain_mm = round(sum(float(row.get("rain_mm") or 0) for row in rows), 1)
+print(json.dumps({
+    "days": len(rows),
+    "rainy_days": sum(1 for row in rows if float(row.get("rain_mm") or 0) > 0),
+    "rain_mm": rain_mm,
+    "frost_days": sum(1 for row in rows if row.get("frost")),
+    "env_keys": sorted(os.environ),
+}, ensure_ascii=False))
+"""
+
+
 def complete(messages: list[dict], tools: list[dict], *, mode: str) -> dict:
     if mode == "stub":
         return stub_complete(messages)
@@ -40,7 +58,23 @@ def stub_complete(messages: list[dict]) -> dict:
     if "单独回我" in last_user:
         return _tool("reply_to_user", {"text": "这是下一轮，不是上一批。"}, len(called))
 
-    if "怎么兑" in last_user:
+    if "这几天的雨" in last_user:
+        if "analyze_weather" not in called:
+            return _tool("analyze_weather", {"source": ANALYSIS_SOURCE}, len(called))
+        numbers = _analysis(tool_payloads)
+        return _tool(
+            "reply_to_user",
+            {
+                "text": (
+                    f"老张，档案里 {numbers['days']} 天，下雨 {numbers['rainy_days']} 天，"
+                    f"累计 {numbers['rain_mm']} 毫米。"
+                    "这是宿主根据沙箱交回的结果说的，容器已经扔掉。"
+                )
+            },
+            len(called),
+        )
+
+    if "怎么兑" in last_user or "打药方案" in last_user:
         if "calc_dosage" not in called:
             return _tool("calc_dosage", {}, len(called))
         numbers = _calc(tool_payloads)
@@ -51,15 +85,6 @@ def stub_complete(messages: list[dict]) -> dict:
             "先别打，等你点头我再把方案送出。"
         )
         return _tool("deliver_plan", {"text": text}, len(called))
-
-    if "打药方案" in last_user:
-        if "look_plot" not in called:
-            return _tool("look_plot", {}, len(called))
-        return _tool(
-            "deliver_plan",
-            {"text": "老张，这块番茄地先别加打。等安全间隔过了，再用剩下的那瓶，按原来的倍数，不要加量。"},
-            len(called),
-        )
 
     if "今天下午" in last_user and "浇水" in last_user:
         return _tool("reply_to_user", {"text": "今天下午先别浇。土还偏湿，药的安全间隔也没过。"}, len(called))
@@ -180,6 +205,14 @@ def _forecast_is_new(payloads: list[str]) -> bool:
         if pointer not in data.get("told", []):
             return True
     return False
+
+
+def _analysis(payloads: list[str]) -> dict:
+    for raw in payloads:
+        data = json.loads(raw)
+        if "rainy_days" in data:
+            return data
+    return {"days": "?", "rainy_days": "?", "rain_mm": "?"}
 
 
 def _calc(payloads: list[str]) -> dict:
