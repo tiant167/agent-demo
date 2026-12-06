@@ -1,0 +1,4 @@
+# Dev only. The demo itself has no third-party dependencies.
+pytest==8.3.5
+pluggy==1.7.0
+iniconfig==2.3.1
