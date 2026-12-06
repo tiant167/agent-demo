@@ -9,6 +9,7 @@ import json
 import sqlite3
 
 from desk.inbox import FOLLOWUP_DUE, SCHEDULE_DUE, enqueue
+from desk.observe import note_tick
 from desk.store import new_id, plus
 
 FOLLOWUP = "followup"
@@ -59,6 +60,10 @@ def _payload(check: str) -> str:
 
 
 def tick(conn: sqlite3.Connection, *, now: str) -> list[dict]:
+    before = [
+        dict(row)
+        for row in conn.execute("SELECT id, kind, due_at, note, status FROM timers")
+    ]
     due = conn.execute(
         """
         SELECT * FROM timers
@@ -108,6 +113,7 @@ def tick(conn: sqlite3.Connection, *, now: str) -> list[dict]:
                 "next_due": next_due,
             }
         )
+    note_tick(conn, now=now, before=before, fired=fired)
     return fired
 
 

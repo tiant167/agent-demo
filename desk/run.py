@@ -11,6 +11,7 @@ from desk.inbox import APPROVAL_RESULT, USER_MESSAGE, event_key
 from desk.llm import complete
 from desk.outbox import APPROVAL, MESSAGE, put
 from desk.route import REACT, REPLAY, RESUME, RULE_REMIND, SKIP, classify
+from desk.observe import note_wake
 from desk.sandbox import dosage_source, run_calc
 from desk.store import new_id
 
@@ -52,6 +53,27 @@ TOOLS = [
 
 
 def run_batch(
+    conn: sqlite3.Connection,
+    data_dir: Path,
+    events: list[sqlite3.Row],
+    *,
+    mode: str,
+    now: str,
+    model=None,
+) -> dict:
+    result = _run_batch_impl(
+        conn,
+        data_dir,
+        events,
+        mode=mode,
+        now=now,
+        model=model,
+    )
+    note_wake(data_dir, result, now=now)
+    return result
+
+
+def _run_batch_impl(
     conn: sqlite3.Connection,
     data_dir: Path,
     events: list[sqlite3.Row],
