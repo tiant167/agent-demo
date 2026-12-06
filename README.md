@@ -1,1 +1,152 @@
-# agent-demo
+# Desk
+
+老张东边一块番茄地的个人 agent。演示是教材，文章是索引：[唤醒不等于推理](article.md)。
+
+它大部分时间在睡。醒来先看这条事件该不该推理。兑药在一个短命沙箱里算。把打药方案发给老张，要等他点头，发送凭据不进沙箱，也不进对话记录。
+
+不是植保问答，也不是一套农事平台。只有这一个农民、这一块地、这一季番茄。
+
+## 环境
+
+Python 3.11+。跑演示不用第三方包。
+
+```bash
+cp .env.example .env
+python3 -m desk demo all --stub
+```
+
+`OPENAI_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_MODEL` 指向任何兼容 Chat Completions 的接口。密钥留空就全部走 stub。有密钥时同一条命令会打到接口；要稳定复现，加上 `--stub`。
+
+`DESK_OUTBOUND_TOKEN` 只在 `desk/approval.py` 的 `execute_send` 里读。留空时用进程内占位符。沙箱子进程拿不到它。
+
+## 八件事
+
+每场结束有一行「要看的」。`[名字] 通过` 只表示这些观察成立。
+
+### A 三句话一次回复
+
+```bash
+python3 -m desk demo burst --stub
+```
+
+老张连发：叶子发黄、要不要浇水、剩下的那瓶还能不能用。worker 先领取这三句，一次 `react`，一条回复。领取之后才到的那句仍是 pending，下一轮才回。
+
+指 `desk/inbox.py` 的 `claim_batch`。
+
+### B 清晨没有新风险
+
+```bash
+python3 -m desk demo quiet --stub
+```
+
+早检跑了一轮，模型调用大于 0，给老张的消息是 0 条。醒了，看了，不说话。
+
+指 `desk/run.py` 里对 `check=forecast` 且没有新指针时的不投递。
+
+### C 降温只说一次
+
+```bash
+python3 -m desk demo notify --stub
+```
+
+今夜降到 8°C，会碰到已经打上的药。说一次，记忆里留下 `forecast:cool-night`。同一场预报再来，分流是 `skip`，模型调用 0，不再发。
+
+指 `desk/route.py` 的 `_forecast`，和 `memory/told.jsonl`。
+
+### D 方案挂起，浇水先答
+
+```bash
+python3 -m desk demo defer --stub
+```
+
+老张要打药方案。`deliver_plan` 结束这一轮，送达记录还是空的。他接着问今天下午能不能浇水，先得到「先别浇」，挂起的方案还在。批准写成一条新的 inbox 事件，下一轮是 `resume`：先发送，再补一句。
+
+拒绝是 `python3 -m desk deny <批准号>`，然后 `work`。场景本身走批准。
+
+指 `desk/approval.py`。
+
+### E 提醒不能送两次
+
+```bash
+python3 -m desk demo crash --stub
+```
+
+降温提醒领走之后进程退出，inbox 里那条还在。另一句已经写入 outbox、还没 ack 时再退出：新 worker 领回同一条，分流 `replay`，模型调用 0，这一句的 outbox 行数是 1。
+
+指 `desk/worker.py` 的租约，和 `desk/outbox.py` 的幂等键。崩溃场景里租约是 0 秒，平时 `work` 是 30 秒。
+
+### F 安全间隔
+
+```bash
+python3 -m desk demo timer --stub
+```
+
+间隔是 48 小时。没到点时 `tick` 写入 0 条。把时钟拨过到期点，写入 1 条，`rule_remind`，模型调用 0，告诉老张可以进地。再说一次，地里没有新变化，分流 `skip`，还是不叫模型。
+
+指 `desk/timer.py` 的 `tick`，和 `desk/route.py` 的 `_safety`。
+
+### G 再响一次也不推理
+
+```bash
+python3 -m desk demo nomodel --stub
+```
+
+`forecast:cool-night` 已经告诉过他，预报 id 没变。定时器到期，tick 仍然写入 inbox（事件不丢）。分流 `skip`。模型调用次数是 0。没有新消息。
+
+测试 `test_repeat_forecast_does_not_call_the_model` 换成一个一调用就失败的模型，用来钉死「没碰到模型」。
+
+指 `desk/route.py`。
+
+### H 沙箱算，批准才发
+
+```bash
+python3 -m desk demo sandbox --stub
+```
+
+2 亩、1500 倍、每亩 30 升水。沙箱打出用药 40 毫升、兑水 60 升。它看见的环境变量只有 `LANG` 和 `PATH`。这时候送达记录是 0。批准回来之后，宿主才把带这些数字的方案送出。凭据不在沙箱里，也不在记录里。
+
+指 `desk/sandbox.py`，对照 `desk/approval.py`。
+
+## 单步
+
+```bash
+python3 -m desk init
+python3 -m desk enqueue "叶子看着发黄"
+python3 -m desk work --once --stub
+python3 -m desk status
+```
+
+`enqueue`、`tick`、`approve`、`deny` 都不叫模型。只有 `work` 会，而且还要先看分流。
+
+## 测试
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pytest -q
+```
+
+不需要密钥。`tests/test_llm.py` 用本机假接口检查客户端把请求发到 `OPENAI_BASE_URL`。
+
+## 目录
+
+```text
+desk/scenarios.py     八个故事
+desk/route.py         先分流
+desk/inbox.py         事件表
+desk/worker.py        一把锁
+desk/run.py           几种跑法
+desk/timer.py         到期才写入
+desk/sandbox.py       只算兑药的短命进程
+desk/approval.py      批准后才发送
+desk/outbox.py        给老张的消息
+desk/memory.py        指针
+desk/world.py         这一块番茄地
+article.md            对着演示写的索引
+```
+
+运行数据在 `data/`，已忽略。
+
+## 许可
+
+[MIT](LICENSE)
