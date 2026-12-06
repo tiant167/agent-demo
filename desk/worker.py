@@ -58,6 +58,7 @@ def work_once(
     crash_after: str | None = None,
     owner: str | None = None,
     model=None,
+    sandbox_runner=None,
 ) -> dict | None:
     now = now or utc_now()
     owner = owner or new_id("wrk")
@@ -69,7 +70,15 @@ def work_once(
             return None
         if crash_after == "after_lease":
             _die("after_lease")
-        outcome = run_batch(conn, data_dir, batch, mode=mode, now=now, model=model)
+        outcome = run_batch(
+            conn,
+            data_dir,
+            batch,
+            mode=mode,
+            now=now,
+            model=model,
+            sandbox_runner=sandbox_runner,
+        )
         if crash_after == "after_effect":
             _die("after_effect")
         ack(conn, [row["id"] for row in batch])
@@ -85,6 +94,7 @@ def work_until_idle(
     mode: str,
     lease_seconds: int = 30,
     model=None,
+    sandbox_runner=None,
 ) -> list[dict]:
     outcomes = []
     for _ in range(10):
@@ -94,6 +104,7 @@ def work_until_idle(
             mode=mode,
             lease_seconds=lease_seconds,
             model=model,
+            sandbox_runner=sandbox_runner,
         )
         if outcome is None:
             break

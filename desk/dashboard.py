@@ -142,7 +142,7 @@ th, td {{ text-align: left; vertical-align: top; padding: 4px 6px; border-bottom
 <header class="top">
   <h1>老张东边这块番茄地</h1>
   <p>控制面观察页。它只读 <code>data/</code>，不跑 worker，也不叫模型。大约每秒刷新。</p>
-  <p class="legend">先看分流。skip、rule_remind、replay 旁边的模型调用是 0。沙箱环境里应该只剩 LANG 和 PATH。请求批准时宿主送达是 0，resume 之后才变成 1。</p>
+  <p class="legend">先看分流。skip、rule_remind、replay 的模型调用是 0。兑药公式在宿主上。模型现写的脚本进短命容器，环境只剩 LANG 和 PATH，网络 none。今天的雨由宿主 tick 写入档案。发送发生在宿主上。</p>
 </header>
 <main>
 {board_html}
@@ -198,6 +198,7 @@ def _scene(scene: dict) -> str:
         parts.append(f'<p class="empty">正在写库，下一秒再看：{escape(str(scene["error"]))}</p>')
     parts.append("<h3>这块地</h3>")
     parts.append(_world(scene.get("world")))
+    parts.append(_archive_table(scene.get("archive") or []))
     parts.append(_memory(scene))
     parts.append("<h3>时间线</h3>")
     parts.append(_trace(scene.get("trace") or []))
@@ -242,6 +243,27 @@ def _world(plot: dict | None) -> str:
     return f'<div class="world">{"".join(rendered)}</div>'
 
 
+def _archive_table(rows: list[dict]) -> str:
+    if not rows:
+        return ""
+    body = []
+    for row in rows:
+        body.append(
+            "<tr>"
+            f"<td>{escape(str(row.get('date') or ''))}</td>"
+            f"<td>{escape(str(row.get('low_c') if row.get('low_c') is not None else ''))}</td>"
+            f"<td>{escape(str(row.get('rain_mm') if row.get('rain_mm') is not None else ''))}</td>"
+            f"<td>{'有' if row.get('frost') else '无'}</td>"
+            "</tr>"
+        )
+    return (
+        "<h3>天气档案</h3>"
+        '<p class="muted">这份文件在宿主上。tick 追加今天。容器只拿到只读副本。</p>'
+        "<table><thead><tr><th>日期</th><th>最低温</th><th>雨量毫米</th><th>霜</th></tr></thead>"
+        f"<tbody>{''.join(body)}</tbody></table>"
+    )
+
+
 def _memory(scene: dict) -> str:
     told = scene.get("told") or []
     progress = scene.get("progress") or {}
@@ -260,6 +282,8 @@ def _trace(events: list[dict]) -> str:
     for index, event in enumerate(events, start=1):
         if event.get("kind") == "tick":
             chunks.append(_tick(index, event))
+        elif event.get("kind") == "archive":
+            chunks.append(_archive_event(index, event))
         else:
             chunks.append(_wake(index, event))
     return "".join(chunks)
@@ -285,6 +309,9 @@ def _wake(index: int, event: dict) -> str:
     )
     if env:
         attrs += f' data-env="{escape(env, quote=True)}"'
+    if sandbox:
+        attrs += f' data-runner="{escape(str(sandbox.get("runner") or ""), quote=True)}"'
+        attrs += f' data-network="{escape(str(sandbox.get("network") or ""), quote=True)}"'
     label = SHAPE_LABEL.get(shape, shape)
     outcome_label = OUTCOME_LABEL.get(outcome, outcome)
     lines = [
@@ -298,6 +325,8 @@ def _wake(index: int, event: dict) -> str:
         lines.append(f'<p class="muted">{escape(str(event["reason"]))}</p>')
     if event.get("detail") and event.get("detail") != event.get("reason"):
         lines.append(f"<p>{escape(str(event['detail']))}</p>")
+    for tool in event.get("host_tools") or []:
+        lines.append(_host_tool(tool))
     if sandbox:
         lines.append(_sandbox(sandbox))
     if event.get("approval_id"):
@@ -306,16 +335,42 @@ def _wake(index: int, event: dict) -> str:
     return "".join(lines)
 
 
+def _host_tool(tool: dict) -> str:
+    return (
+        f'<p data-where="host" data-tool="{escape(str(tool.get("name") or ""), quote=True)}">'
+        "宿主工具 "
+        f"{escape(str(tool.get('name') or ''))}："
+        f"用药 {escape(_text(tool.get('product_ml')))} 毫升，"
+        f"兑水 {escape(_text(tool.get('water_l')))} 升"
+        f"（{escape(_text(tool.get('area_mu')))} 亩，稀释 {escape(_text(tool.get('dilution')))} 倍）。"
+        "公式在仓库里，不进容器。</p>"
+    )
+
+
 def _sandbox(sandbox: dict) -> str:
     keys = [str(key) for key in sandbox.get("env_keys") or []]
     key_text = "、".join(keys) if keys else "（空）"
     cred = "沙箱里出现了凭据。" if sandbox.get("credentials_present") else "沙箱里没有发送凭据，也没有模型密钥。"
+    runner = sandbox.get("runner") or ""
+    where = "这次用桩跑同一段脚本。" if runner == "stub" else "这次跑在容器里。"
     return (
-        "<p>沙箱算出 "
-        f"用药 {escape(_text(sandbox.get('product_ml')))} 毫升，"
-        f"兑水 {escape(_text(sandbox.get('water_l')))} 升"
-        f"（{escape(_text(sandbox.get('area_mu')))} 亩，稀释 {escape(_text(sandbox.get('dilution')))} 倍）。"
-        f"环境变量：{escape(key_text)}。{escape(cred)}</p>"
+        "<p>模型写的脚本。"
+        f"{escape(where)}隔离边界是 docker run --rm --network none。"
+        f"执行器 {escape(_text(runner))}，网络 {escape(_text(sandbox.get('network')))}，档案只读。"
+        f"下雨 {escape(_text(sandbox.get('rainy_days')))} 天，累计 {escape(_text(sandbox.get('rain_mm')))} 毫米。"
+        f"环境变量：{escape(key_text)}。{escape(cred)}容器不发送。</p>"
+    )
+
+
+def _archive_event(index: int, event: dict) -> str:
+    appended = "true" if event.get("appended") else "false"
+    verb = "追加" if event.get("appended") else "已有，不重复写"
+    return (
+        f'<article class="archive" data-kind="archive" data-where="host" data-appended="{appended}">'
+        f'<p><span class="muted">第 {index} 步</span> '
+        f'<span class="shape">archive · 宿主档案</span></p>'
+        f"<p>宿主{verb}天气档案 {escape(str(event.get('date') or ''))}。沙箱不负责记得昨天。</p>"
+        "</article>"
     )
 
 
@@ -342,6 +397,8 @@ def _tick(index: int, event: dict) -> str:
 
 
 def _tick_label(item: dict) -> str:
+    if item.get("archived"):
+        return "已到期，宿主写入天气档案，不进 inbox"
     if item.get("fired"):
         return "已到期，写入 inbox"
     if item.get("status") == "done":

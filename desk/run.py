@@ -11,14 +11,17 @@ from desk.inbox import APPROVAL_RESULT, USER_MESSAGE, event_key
 from desk.llm import complete
 from desk.outbox import APPROVAL, MESSAGE, put
 from desk.route import REACT, REPLAY, RESUME, RULE_REMIND, SKIP, classify
+from desk import archive
+from desk.dosage import calc_dosage
 from desk.observe import note_wake
-from desk.sandbox import dosage_source, run_calc
+from desk.sandbox import docker_execute, run_untrusted, stub_execute
 from desk.store import new_id
 
 SYSTEM = """你只照料老张东边这一块番茄地、这一季番茄。不要写成植保百科。
 用工具：
 - look_plot 看地块、天气、上次打药
-- calc_dosage 在沙箱里算兑水量和用药量
+- calc_dosage 用仓库里的公式算兑药，在宿主上算
+- analyze_weather 把你现写的 Python 放进短命容器，只读天气档案。不要在脚本里发送
 - deliver_plan 把方案发给老张；调用后这一轮结束，等批准，不要假装已经发出
 - reply_to_user 给老张一句
 - stay_quiet 什么都不发
@@ -40,7 +43,13 @@ def _spec(name: str, description: str, properties: dict, required: list[str] | N
 
 TOOLS = [
     _spec("look_plot", "查看这块番茄地的现状。", {}),
-    _spec("calc_dosage", "按面积和稀释倍数计算用药量和兑水量。在沙箱里执行。", {}),
+    _spec("calc_dosage", "按面积和稀释倍数计算用药量和兑水量。公式已经审过，在宿主上算。", {}),
+    _spec(
+        "analyze_weather",
+        "提交一段现写的 Python，在短命容器里只读天气档案。档案由宿主维护。脚本不能发送。",
+        {"source": {"type": "string"}},
+        ["source"],
+    ),
     _spec(
         "deliver_plan",
         "把打药方案发给老张。第一次调用会挂起等待批准。",
@@ -60,6 +69,7 @@ def run_batch(
     mode: str,
     now: str,
     model=None,
+    sandbox_runner=None,
 ) -> dict:
     result = _run_batch_impl(
         conn,
@@ -68,6 +78,7 @@ def run_batch(
         mode=mode,
         now=now,
         model=model,
+        sandbox_runner=sandbox_runner,
     )
     note_wake(data_dir, result, now=now)
     return result
@@ -81,6 +92,7 @@ def _run_batch_impl(
     mode: str,
     now: str,
     model=None,
+    sandbox_runner=None,
 ) -> dict:
     route = classify(conn, data_dir, events)
     key = event_key(events)
@@ -122,7 +134,10 @@ def _run_batch_impl(
 
     session_id = _session_id(conn, events)
     transcript = _load_transcript(conn, session_id, now)
-    state = {"sandbox": None}
+    state = {"sandbox": None, "host_tools": []}
+    runner = sandbox_runner
+    if runner is None:
+        runner = stub_execute if mode == "stub" else docker_execute
     if route["shape"] == RESUME:
         payload = json.loads(events[0]["payload"])
         result = _apply_saved_call(data_dir, payload)
@@ -137,6 +152,7 @@ def _run_batch_impl(
         mode=mode,
         tracked=tracked,
         state=state,
+        execute=runner,
         resume=route["shape"] == RESUME,
     )
     saved = _persist(
@@ -152,6 +168,7 @@ def _run_batch_impl(
     saved["model_calls"] = calls["n"]
     saved["event_ids"] = event_ids
     saved["sandbox"] = state["sandbox"]
+    saved["host_tools"] = list(state["host_tools"])
     return saved
 
 
@@ -180,7 +197,7 @@ def _rule_remind(conn, data_dir, route, key, event_ids, now) -> dict:
     )
 
 
-def _loop(data_dir, transcript, *, route, key, session_id, mode, tracked, state, resume) -> dict:
+def _loop(data_dir, transcript, *, route, key, session_id, mode, tracked, state, execute, resume) -> dict:
     for _step in range(4):
         message = tracked(
             [{"role": "system", "content": _system(data_dir)}, *transcript],
@@ -204,7 +221,7 @@ def _loop(data_dir, transcript, *, route, key, session_id, mode, tracked, state,
                 return _from_reply(args.get("text") or "", route)
             if name == "stay_quiet":
                 return {"outcome": "silent", "detail": args.get("reason") or "stay_quiet"}
-            result = _host_tool(data_dir, name, state)
+            result = _host_tool(data_dir, name, args, state, execute)
             transcript.append(_tool_message(call["id"], result))
     if route.get("check") == "forecast" and not route.get("pointer"):
         return {"outcome": "silent", "detail": "步数用尽，没有新风险，不发"}
@@ -241,15 +258,23 @@ def _defer(session_id: str, key: str, args: dict, call_id: str) -> dict:
     }
 
 
-def _host_tool(data_dir: Path, name: str, state: dict) -> dict:
+def _host_tool(data_dir: Path, name: str, args: dict, state: dict, execute) -> dict:
     if name == "look_plot":
         return world.snapshot(data_dir, memory.pointers(data_dir))
     if name == "calc_dosage":
         plot = world.load(data_dir)
         spray = plot["spray"]
-        result = run_calc(
-            dosage_source(plot["area_mu"], spray["dilution"], spray["water_l_per_mu"])
-        )
+        result = calc_dosage(plot["area_mu"], spray["dilution"], spray["water_l_per_mu"])
+        state["host_tools"].append(result)
+        return result
+    if name == "analyze_weather":
+        source = args.get("source") or ""
+        if not source.strip():
+            return {"error": "脚本是空的"}
+        before = archive.export_text(data_dir)
+        result = run_untrusted(source, before, execute=execute)
+        if archive.export_text(data_dir) != before:
+            raise RuntimeError("沙箱改动了宿主上的天气档案")
         state["sandbox"] = result
         return result
     return {"error": f"未知工具 {name}"}
@@ -349,6 +374,7 @@ def _done(**fields) -> dict:
     fields.setdefault("approval_id", None)
     fields.setdefault("stored_outcome", fields["outcome"])
     fields.setdefault("sandbox", None)
+    fields.setdefault("host_tools", [])
     return fields
 
 

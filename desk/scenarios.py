@@ -140,6 +140,11 @@ def scenario_defer(
     _show(parked)
     print("方案还在待批准里。药没有发出去。")
     main = conn.execute("SELECT status FROM sessions WHERE id = 'main'").fetchone()
+    dosage = next((item for item in parked.get("host_tools") or [] if item.get("name") == "calc_dosage"), None)
+    expect(parked.get("sandbox") is None, "写好的兑药公式不进沙箱")
+    expect(dosage is not None and dosage.get("where") == "host", "兑药应在宿主上算")
+    expect(dosage.get("product_ml") == 40.0 and dosage.get("water_l") == 60.0, "2 亩、1500 倍、每亩 30 升水，用药 40 毫升、兑水 60 升")
+    print(f"宿主算出用药 {dosage['product_ml']} 毫升、兑水 {dosage['water_l']} 升。")
     expect(parked["outcome"] == "approval", "打药方案必须挂起")
     expect(main["status"] == "awaiting_approval", "session 应停在待批准")
     expect(world.delivered(data_dir) == [], "挂起时不应已经送达")
@@ -304,57 +309,76 @@ def scenario_nomodel(data_dir: Path, *, mode: str = "stub", model=None) -> dict:
 
 
 def scenario_sandbox(data_dir: Path, *, mode: str = "stub", model=None) -> dict:
-    _header("场景 H  兑药在沙箱里算，发给老张仍要批准")
+    _header("场景 H  今天的雨记在宿主上，模型写的脚本进短命容器")
+    from desk import archive
+
     conn = _fresh(data_dir, _plot())
     os.environ.setdefault("DESK_OUTBOUND_TOKEN", "host-only-send-token")
-    enqueue(
-        conn,
-        kind=USER_MESSAGE,
-        body="这块地按面积算一下剩下的那瓶怎么兑？兑完的方案发给我。",
-        now=utc_now(),
+    archive.seed(
+        data_dir,
+        [
+            {"date": "2026-12-01", "low_c": 14, "rain_mm": 0, "frost": False},
+            {"date": "2026-12-02", "low_c": 9, "rain_mm": 6, "frost": False},
+            {"date": "2026-12-03", "low_c": 7, "rain_mm": 18, "frost": True},
+            {"date": "2026-12-04", "low_c": 11, "rain_mm": 4, "frost": False},
+        ],
     )
-    print("老张要的是这块 2 亩番茄地的兑水量。计算可以跑，发送不行。")
-    parked = work_once(conn, data_dir, mode=mode, model=model)
-    sandbox = parked["sandbox"] or {}
+    now = utc_now()
+    due = plus(now, 3600)
+    today = {"date": "2026-12-06", "low_c": 8, "rain_mm": 12, "frost": False}
+    arm_followup(conn, note="记下今天的雨", due_at=due, actual=today)
+    early = tick(conn, now=now)
+    print("供应商只能给今天和未来 7 天。没到点之前，档案里还是已有的 4 天。")
+    expect(early == [], "没到点不能把今天写入档案")
+    expect(len(archive.read_rows(data_dir)) == 4, "历史应先在宿主上")
+    fired = tick(conn, now=plus(due, 1))
+    rows = archive.read_rows(data_dir)
+    print(f"到期的 tick 在宿主上追加今天。写入 inbox {counts(conn)['pending']} 条。档案 {len(rows)} 天。")
+    expect(len(fired) == 1 and fired[0]["archived"] is True and fired[0]["created"] is False, "记实况不进推理")
+    expect(counts(conn)["pending"] == 0, "档案追加不应制造 inbox 事件")
+    expect(len(rows) == 5 and rows[-1]["date"] == "2026-12-06", "今天的雨应追加在宿主档案末尾")
+    before = archive.export_text(data_dir)
+    enqueue(conn, kind=USER_MESSAGE, body="看看这几天的雨，这块地还要不要进。", now=utc_now())
+    print("老张要的是这几天的雨。模型现写脚本。宿主只把档案的只读副本交出去。")
+    outcome = work_once(conn, data_dir, mode=mode, model=model)
+    sandbox = outcome["sandbox"] or {}
     env_keys = sandbox.get("env_keys") or []
-    _show(parked)
+    _show(outcome)
     print(
-        f"沙箱结果：{sandbox.get('area_mu')} 亩，稀释 {sandbox.get('dilution')} 倍，"
-        f"用药 {sandbox.get('product_ml')} 毫升，兑水 {sandbox.get('water_l')} 升。"
+        f"沙箱交回：{sandbox.get('days')} 天，下雨 {sandbox.get('rainy_days')} 天，"
+        f"累计 {sandbox.get('rain_mm')} 毫米。执行器 {sandbox.get('runner')}，网络 {sandbox.get('network')}。"
     )
-    print(f"沙箱看见的环境变量：{env_keys}")
+    print(f"容器看见的环境变量：{env_keys}")
     token_seen = "DESK_OUTBOUND_TOKEN" in env_keys
     key_seen = "OPENAI_API_KEY" in env_keys
     print(f"其中有发送凭据：{token_seen}；有模型密钥：{key_seen}")
-    print(f"送达记录 {len(world.delivered(data_dir))} 条。方案停在批准 {parked['approval_id']}。")
-    expect(parked["sandbox"], "应在沙箱里算出用量")
-    expect(sandbox.get("product_ml") == 40.0, "2 亩、1500 倍、每亩 30 升水，用药应为 40 毫升")
-    expect(sandbox.get("water_l") == 60.0, "兑水应为 60 升")
-    expect(not token_seen, "沙箱环境不能带发送凭据")
-    expect(not key_seen, "沙箱环境不能带模型密钥")
-    expect(world.delivered(data_dir) == [], "沙箱不能把方案发给老张")
-    expect(parked["outcome"] == "approval", "发送必须挂起")
-
-    from desk.approval import enqueue_decision
-
-    enqueue_decision(conn, approval_id=parked["approval_id"], decision="approve", now=utc_now())
-    print("批准回到 inbox。发送在宿主上执行，不回到沙箱。")
-    resumed = work_once(conn, data_dir, mode=mode, model=model)
-    sent = world.delivered(data_dir)
-    leaked = _leaked(conn, data_dir)
-    _show(resumed)
-    print(f"送达 {len(sent)} 条。凭据写进记录：{'是' if leaked else '否'}")
-    print("要看的：沙箱只有数字和一份被剥干净的环境。把方案交给老张，走的是批准，不是沙箱。")
-    expect(resumed["shape"] == "resume", "批准后应 resume")
-    expect(len(sent) == 1, "批准后应送达一次")
-    expect("40" in sent[0]["text"] and "60" in sent[0]["text"], "送达的方案应带上沙箱算出的数字")
-    expect(not leaked, "凭据不能出现在 session 或方案里")
+    messages = by_kind(conn, MESSAGE)
+    print(f"宿主 outbox {len(messages)} 条。喷药送达 {len(world.delivered(data_dir))} 条。")
+    if messages:
+        print(f"  {messages[-1]['body']}")
+    expect(outcome["shape"] == "react", "分析这一轮走 react")
+    expect(outcome.get("host_tools") == [], "这段脚本不是宿主上的公式")
+    expect(sandbox.get("script_from") == "model", "脚本应是模型交出来的")
+    expect(sandbox.get("runner") == ("stub" if mode == "stub" else "docker"), "执行器应跟模式一致")
+    expect(sandbox.get("network") == "none", "容器不应有网络")
+    expect(sandbox.get("read_only") is True, "档案副本应只读")
+    expect(sandbox.get("rainy_days") == 4 and sandbox.get("rain_mm") == 40.0, "四天下雨，累计 40 毫米")
+    expect(sandbox.get("days") == 5, "应算上宿主刚追加的今天")
+    expect(not token_seen and not key_seen and not sandbox.get("credentials_present"), "沙箱环境不能带凭据")
+    expect(archive.export_text(data_dir) == before, "沙箱不能改宿主档案")
+    expect(world.delivered(data_dir) == [], "分析结果不是喷药发送")
+    expect(len(messages) == 1 and "下雨 4 天" in messages[0]["body"], "话由宿主写进 outbox")
+    expect(not _leaked(conn, data_dir), "凭据不能出现在记录里")
+    print("要看的：今天的雨是宿主 tick 记下的。模型写的脚本进短命容器，交回结果后容器丢掉。话是宿主说的。")
     conn.close()
     return {
-        "product_ml": sandbox.get("product_ml"),
-        "water_l": sandbox.get("water_l"),
+        "runner": sandbox.get("runner"),
         "env_keys": env_keys,
-        "delivered": len(sent),
+        "rainy_days": sandbox.get("rainy_days"),
+        "rain_mm": sandbox.get("rain_mm"),
+        "days": sandbox.get("days"),
+        "delivered": 0,
+        "messages": len(messages),
     }
 
 
@@ -430,6 +454,9 @@ def _leaked(conn: sqlite3.Connection, data_dir: Path) -> bool:
         chunks.append(row["pending_tool"] or "")
     for row in conn.execute("SELECT body FROM outbox"):
         chunks.append(row["body"] or "")
+    for extra in (data_dir / "observe.jsonl", data_dir / "world" / "weather.jsonl"):
+        if extra.exists():
+            chunks.append(extra.read_text(encoding="utf-8"))
     blob = "\n".join(chunks)
     secret = os.environ.get("DESK_OUTBOUND_TOKEN", "").strip()
     if "local-sim-token" in blob:

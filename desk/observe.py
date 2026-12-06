@@ -23,7 +23,7 @@ SCENES = (
     ("crash", "E", "提醒不能送两次"),
     ("timer", "F", "安全间隔"),
     ("nomodel", "G", "再响一次也不推理"),
-    ("sandbox", "H", "沙箱算，批准才发"),
+    ("sandbox", "H", "模型写脚本，容器里算雨"),
 )
 SCENE_ORDER = {name: index for index, (name, _letter, _title) in enumerate(SCENES)}
 SCENE_META = {name: (letter, title) for name, letter, title in SCENES}
@@ -46,21 +46,40 @@ def note_wake(data_dir: Path, result: dict, *, now: str) -> None:
         "approval_id": result.get("approval_id"),
         "stored_outcome": result.get("stored_outcome"),
         "event_ids": list(result.get("event_ids") or []),
+        "host_tools": [
+            view
+            for item in (result.get("host_tools") or [])
+            if (view := _host_tool_view(item))
+        ],
         "sandbox": _sandbox_view(result.get("sandbox")),
         "delivered_count": len(world.delivered(data_dir)),
     }
     _append(data_dir, record)
 
 
+def note_archive(data_dir: Path, *, now: str, date: str, appended: bool) -> None:
+    _append(
+        data_dir,
+        {
+            "kind": "archive",
+            "at": now,
+            "date": date,
+            "appended": appended,
+            "where": "host",
+        },
+    )
+
+
 def note_tick(conn: sqlite3.Connection, *, now: str, before: list, fired: list[dict]) -> None:
     data_dir = data_dir_of(conn)
     if data_dir is None:
         return
-    fired_ids = {item["timer_id"] for item in fired}
+    fired_by_id = {item["timer_id"]: item for item in fired}
     checked = []
     for timer in before:
         status = timer["status"]
         due = status == "armed" and timer["due_at"] <= now
+        info = fired_by_id.get(timer["id"]) or {}
         checked.append(
             {
                 "id": timer["id"],
@@ -69,12 +88,14 @@ def note_tick(conn: sqlite3.Connection, *, now: str, before: list, fired: list[d
                 "due_at": timer["due_at"],
                 "status": status,
                 "due": due,
-                "fired": timer["id"] in fired_ids,
+                "fired": timer["id"] in fired_by_id,
+                "archived": bool(info.get("archived")),
+                "enqueued": bool(info.get("created")),
             }
         )
     _append(
         data_dir,
-        {"kind": "tick", "at": now, "fired": len(fired_ids), "checked": checked},
+        {"kind": "tick", "at": now, "fired": len(fired_by_id), "checked": checked},
     )
 
 
@@ -128,6 +149,7 @@ def _scene(path: Path) -> dict:
         "outbox": [],
         "timers": [],
         "sessions": [],
+        "archive": _read_jsonl(path / "world" / "weather.jsonl"),
         "trace": trace,
         "error": None,
     }
@@ -236,18 +258,59 @@ def _connect_ro(path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _host_tool_view(raw: object) -> dict | None:
+    if not isinstance(raw, dict) or not raw.get("name"):
+        return None
+    return {
+        "name": raw.get("name"),
+        "where": "host",
+        "area_mu": raw.get("area_mu"),
+        "dilution": raw.get("dilution"),
+        "product_ml": raw.get("product_ml"),
+        "water_l": raw.get("water_l"),
+    }
+
+
 def _sandbox_view(raw: object) -> dict | None:
     if not isinstance(raw, dict):
         return None
     keys = [str(key) for key in (raw.get("env_keys") or [])]
     return {
-        "area_mu": raw.get("area_mu"),
-        "dilution": raw.get("dilution"),
-        "product_ml": raw.get("product_ml"),
-        "water_l": raw.get("water_l"),
+        "runner": raw.get("runner"),
+        "intended": raw.get("intended") or "docker",
+        "network": raw.get("network") or "none",
+        "read_only": bool(raw.get("read_only", True)),
+        "script_from": raw.get("script_from") or "model",
         "env_keys": keys,
-        "credentials_present": any(name in keys for name in SECRET_ENV),
+        "credentials_present": any(name in keys for name in SECRET_ENV) or bool(raw.get("credentials_present")),
+        "days": raw.get("days"),
+        "rainy_days": raw.get("rainy_days"),
+        "rain_mm": raw.get("rain_mm"),
+        "frost_days": raw.get("frost_days"),
     }
+
+
+def _read_jsonl(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict):
+            rows.append(
+                {
+                    "date": item.get("date"),
+                    "low_c": item.get("low_c"),
+                    "rain_mm": item.get("rain_mm"),
+                    "frost": item.get("frost"),
+                }
+            )
+    return rows
 
 
 def _append(data_dir: Path, record: dict) -> None:

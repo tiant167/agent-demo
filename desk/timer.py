@@ -8,8 +8,9 @@ from __future__ import annotations
 import json
 import sqlite3
 
+from desk.archive import append_actual
 from desk.inbox import FOLLOWUP_DUE, SCHEDULE_DUE, enqueue
-from desk.observe import note_tick
+from desk.observe import data_dir_of, note_tick
 from desk.store import new_id, plus
 
 FOLLOWUP = "followup"
@@ -19,7 +20,12 @@ DONE = "done"
 
 
 def arm_followup(
-    conn: sqlite3.Connection, *, note: str, due_at: str, check: str = ""
+    conn: sqlite3.Connection,
+    *,
+    note: str,
+    due_at: str,
+    check: str = "",
+    actual: dict | None = None,
 ) -> str:
     timer_id = new_id("tmr")
     conn.execute(
@@ -27,7 +33,7 @@ def arm_followup(
         INSERT INTO timers (id, kind, due_at, every_seconds, note, status, payload)
         VALUES (?, ?, ?, NULL, ?, ?, ?)
         """,
-        (timer_id, FOLLOWUP, due_at, note, ARMED, _payload(check)),
+        (timer_id, FOLLOWUP, due_at, note, ARMED, _timer_payload(check=check, actual=actual)),
     )
     conn.commit()
     return timer_id
@@ -56,7 +62,30 @@ def arm_schedule(
 
 
 def _payload(check: str) -> str:
-    return json.dumps({"check": check} if check else {}, ensure_ascii=False)
+    return _timer_payload(check=check)
+
+
+def _archive_actual(conn: sqlite3.Connection, extra: dict, now: str) -> bool:
+    actual = extra.get("actual")
+    data_dir = data_dir_of(conn)
+    if data_dir is None or not isinstance(actual, dict):
+        return False
+    return append_actual(data_dir, actual, now=now)
+
+
+def _timer_payload(*, check: str = "", actual: dict | None = None) -> str:
+    payload: dict = {}
+    if check:
+        payload["check"] = check
+    if actual is not None:
+        payload["record"] = "weather"
+        payload["actual"] = {
+            "date": str(actual.get("date")),
+            "low_c": actual.get("low_c"),
+            "rain_mm": actual.get("rain_mm", 0),
+            "frost": bool(actual.get("frost")),
+        }
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def tick(conn: sqlite3.Connection, *, now: str) -> list[dict]:
@@ -74,8 +103,36 @@ def tick(conn: sqlite3.Connection, *, now: str) -> list[dict]:
     ).fetchall()
     fired = []
     for timer in due:
-        kind = FOLLOWUP_DUE if timer["kind"] == FOLLOWUP else SCHEDULE_DUE
         extra = json.loads(timer["payload"] or "{}")
+        if extra.get("record") == "weather":
+            archived = _archive_actual(conn, extra, now)
+            if timer["kind"] == FOLLOWUP:
+                conn.execute(
+                    "UPDATE timers SET status = ? WHERE id = ?",
+                    (DONE, timer["id"]),
+                )
+                next_due = None
+            else:
+                next_due = plus(timer["due_at"], int(timer["every_seconds"]))
+                while next_due <= now:
+                    next_due = plus(next_due, int(timer["every_seconds"]))
+                conn.execute(
+                    "UPDATE timers SET due_at = ? WHERE id = ?",
+                    (next_due, timer["id"]),
+                )
+            conn.commit()
+            fired.append(
+                {
+                    "timer_id": timer["id"],
+                    "kind": timer["kind"],
+                    "event_id": None,
+                    "created": False,
+                    "archived": archived,
+                    "next_due": next_due,
+                }
+            )
+            continue
+        kind = FOLLOWUP_DUE if timer["kind"] == FOLLOWUP else SCHEDULE_DUE
         dedup = f"timer:{timer['id']}:{timer['due_at']}"
         event_id, created = enqueue(
             conn,
