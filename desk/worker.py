@@ -63,7 +63,7 @@ def work_once(
     now = now or utc_now()
     owner = owner or new_id("wrk")
     if not acquire(conn, owner, now, lease_seconds):
-        raise WorkerBusy("已有一个 worker 持有锁")
+        raise WorkerBusy("已经有一轮在处理，这次先不醒")
     try:
         batch = claim_batch(conn, now=now, lease_seconds=lease_seconds)
         if not batch:
@@ -113,7 +113,11 @@ def work_until_idle(
 
 
 def _die(where: str) -> None:
-    print(f"模拟崩溃：{where}，进程退出，不 ack inbox", flush=True)
+    where_text = {
+        "after_lease": "刚领走，还没开始想",
+        "after_effect": "话已经写好，还没标记完成",
+    }.get(where, where)
+    print(f"模拟崩溃：{where_text}。进程退出，这条待办还没标记完成", flush=True)
     if os.environ.get("DESK_HARD_CRASH") == "1":
         os._exit(75)
     raise SimulatedCrash(where)

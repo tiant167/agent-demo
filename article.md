@@ -12,8 +12,8 @@
 flowchart LR
   plot[老张的番茄地] --> plane[控制面：待办 / 分流 / 记忆]
   timers[安全间隔与再看一遍] --> plane
-  plane --> worker[一次只醒一个]
-  worker --> route[先决定要不要推理]
+  plane --> awake[一次只醒一个]
+  awake --> route[先决定要不要推理]
   route --> quiet[不必再处理]
   route --> react[需要推理]
   route --> resume[接着上次挂起的事继续]

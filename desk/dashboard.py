@@ -123,7 +123,7 @@ th, td {{ text-align: left; vertical-align: top; padding: 4px 6px; border-bottom
 <body>
 <header class="top">
   <h1>老张东边这块番茄地</h1>
-  <p>控制面观察页。它只读 <code>data/</code>，不跑 worker，也不叫模型。大约每秒刷新。</p>
+  <p>观察页。它只看已经写下的记录，不替控制面做事，也不叫模型。大约每秒刷新。</p>
   <p class="legend">先看这一轮要不要推理。不必再处理、按规则提醒、按上次结果重做，这三种都不叫模型。兑药用的是控制面里写好的公式。模型当场写的脚本放进临时容器，容器没有网络，跑完就关掉。今天的雨由控制面记进档案。话和打药方案都由控制面交给老张。</p>
 </header>
 <main>
@@ -375,7 +375,7 @@ def _archive_event(index: int, event: dict) -> str:
 def _tick(index: int, event: dict) -> str:
     checked = event.get("checked") or []
     if not checked:
-        body = '<p data-due="false" data-fired="false">没有定时器。</p>'
+        body = '<p data-due="false" data-fired="false">没有定时提醒。</p>'
     else:
         rows = []
         for item in checked:
@@ -408,7 +408,7 @@ def _tick_label(item: dict) -> str:
 
 def _timers(timers: list[dict]) -> str:
     if not timers:
-        return '<p class="empty">没有定时器。</p>'
+        return '<p class="empty">没有定时提醒。</p>'
     rows = []
     for timer in timers:
         phase = label(PHASE, timer.get("phase"))

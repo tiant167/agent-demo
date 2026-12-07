@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import urllib.request
 
-from desk.dashboard import open_server
+from desk.dashboard import open_server, render_board
 from desk.scenarios import (
     scenario_burst,
     scenario_defer,
@@ -49,6 +49,38 @@ def test_dashboard_explains_the_late_question_and_the_morning_timer(tmp_path):
     assert "清晨看天气和这块番茄地" in html
     assert "schedule_due" not in html
     assert "宿主" not in html
+    assert "worker" not in html
+    assert "没有定时器" not in html
+    assert "只看已经写下的记录，不替控制面做事，也不叫模型" in html
+    assert "没有定时提醒。" in html
+
+
+def test_dashboard_empty_reminders_use_plain_chinese():
+    html = render_board(
+        {
+            "scenes": [
+                {
+                    "name": "empty",
+                    "letter": "·",
+                    "title": "还没有提醒",
+                    "world": None,
+                    "archive": [],
+                    "told": [],
+                    "progress": None,
+                    "trace": [{"kind": "tick", "checked": []}],
+                    "timers": [],
+                    "inbox": [],
+                    "outbox": [],
+                    "sessions": [],
+                    "delivered": [],
+                    "error": None,
+                }
+            ]
+        }
+    )
+    assert html.count("没有定时提醒。") == 2
+    assert "没有定时器" not in html
+    assert "worker" not in html
 
 
 def test_dashboard_surfaces_routes_that_do_not_call_the_model(tmp_path):

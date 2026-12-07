@@ -33,7 +33,7 @@ def scenario_burst(data_dir: Path, *, mode: str = "stub", model=None) -> dict:
         enqueue(conn, kind=USER_MESSAGE, body=text, now=now)
     print("老张先说了三句。控制面还没醒，所以还没开始想。")
     if not acquire(conn, "burst", now, 30):
-        raise DemoFailure("拿不到 worker 锁")
+        raise DemoFailure("这一次醒不过来，已经有一轮占着")
     try:
         batch = claim_batch(conn, now=now, lease_seconds=30)
         late_id, _ = enqueue(
@@ -256,7 +256,7 @@ def scenario_timer(data_dir: Path, *, mode: str = "stub", model=None) -> dict:
     early = tick(conn, now=now)
     print("药已经打上。安全间隔是 48 小时，不是几秒。")
     print(f"现在看一次定时提醒：写成待办 {len(early)} 条。待办 { _count_text(counts(conn)) }。")
-    expect(early == [], "间隔没到，tick 不能把事件写进 inbox")
+    expect(early == [], "没到点，不能把提醒写成待办")
     fired = tick(conn, now=plus(safe_after, 60))
     again = tick(conn, now=plus(safe_after, 120))
     timer = list_timers(conn)[0]
@@ -293,7 +293,7 @@ def scenario_timer(data_dir: Path, *, mode: str = "stub", model=None) -> dict:
 
 
 def scenario_nomodel(data_dir: Path, *, mode: str = "stub", model=None) -> dict:
-    _header("场景 G  降温说过了，定时器再响也不叫模型")
+    _header("场景 G  降温说过了，定时提醒再响也不叫模型")
     conn = _fresh(data_dir, _plot(frost=True, low_c=8, forecast_id="cool-night"))
     memory.remember_told(data_dir, "forecast:cool-night", "已告诉老张：今夜降温")
     arm_followup(
@@ -305,7 +305,7 @@ def scenario_nomodel(data_dir: Path, *, mode: str = "stub", model=None) -> dict:
     fired = tick(conn, now=utc_now())
     print("今夜降温已经告诉过老张，预报没有变。")
     print(f"一次性提醒到点，写成待办 {len(fired)} 条。事情没有丢，但接下来不必再推理。")
-    expect(len(fired) == 1, "到期的定时器应写入 inbox")
+    expect(len(fired) == 1, "到点的提醒应写成一条待办")
     outcome = work_once(conn, data_dir, mode=mode, model=model)
     _show(outcome)
     visible = by_kind(conn, MESSAGE)
@@ -346,7 +346,7 @@ def scenario_sandbox(data_dir: Path, *, mode: str = "stub", model=None) -> dict:
     rows = archive.read_rows(data_dir)
     print(f"到点之后，控制面把今天补进档案。新待办 {counts(conn)['pending']} 条。档案 {len(rows)} 天。")
     expect(len(fired) == 1 and fired[0]["archived"] is True and fired[0]["created"] is False, "记实况不进推理")
-    expect(counts(conn)["pending"] == 0, "档案追加不应制造 inbox 事件")
+    expect(counts(conn)["pending"] == 0, "补天气档案时不应另开一条待办")
     expect(len(rows) == 5 and rows[-1]["date"] == "2026-12-06", "今天的雨应补在档案末尾")
     before = archive.export_text(data_dir)
     enqueue(conn, kind=USER_MESSAGE, body="看看这几天的雨，这块地还要不要进。", now=utc_now())
