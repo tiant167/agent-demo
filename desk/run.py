@@ -21,14 +21,19 @@ SYSTEM = """你只照料老张东边这一块番茄地、这一季番茄。不�
 用工具：
 - look_plot 看地块、天气、上次打药
 - calc_dosage 用已经写好的公式算兑药
-- analyze_weather 把你现写的 Python 放进短命容器，只读天气档案。不要在脚本里发送
 - deliver_plan 把方案发给老张；调用后这一轮结束，等批准，不要假装已经发出
 - reply_to_user 给老张一句
 - stay_quiet 什么都不发
 
+叶子、浇水、打药、能不能进地，看完地块就回复，不要写脚本。
 清晨检查：没有新的降温或雨水就 stay_quiet。
 老张连发的几句合成一次 reply_to_user。
 """
+
+ARCHIVE_NOTE = (
+    "这一轮老张在问这几天的雨。可以调用 analyze_weather："
+    "把你现写的 Python 放进临时容器，只读天气档案。不要在脚本里发送。\n"
+)
 
 
 def _spec(name: str, description: str, properties: dict, required: list[str] | None = None) -> dict:
@@ -41,15 +46,15 @@ def _spec(name: str, description: str, properties: dict, required: list[str] | N
     }
 
 
+ARCHIVE_TOOL = _spec(
+    "analyze_weather",
+    "提交一段现写的 Python，放进临时容器，只读天气档案。档案由控制面维护。脚本不能发送。只在老张问这几天的雨时使用。",
+    {"source": {"type": "string"}},
+    ["source"],
+)
 TOOLS = [
     _spec("look_plot", "查看这块番茄地的现状。", {}),
     _spec("calc_dosage", "按面积和稀释倍数计算用药量和兑水量。公式已经写好，在控制面里算。", {}),
-    _spec(
-        "analyze_weather",
-        "提交一段现写的 Python，放进临时容器，只读天气档案。档案由控制面维护。脚本不能发送。",
-        {"source": {"type": "string"}},
-        ["source"],
-    ),
     _spec(
         "deliver_plan",
         "把打药方案发给老张。第一次调用会挂起等待批准。",
@@ -138,6 +143,7 @@ def _run_batch_impl(
     runner = sandbox_runner
     if runner is None:
         runner = stub_execute if mode == "stub" else docker_execute
+    archive = _asks_for_archive(events)
     if route["shape"] == RESUME:
         payload = json.loads(events[0]["payload"])
         result = _apply_saved_call(data_dir, payload)
@@ -154,6 +160,8 @@ def _run_batch_impl(
         state=state,
         execute=runner,
         resume=route["shape"] == RESUME,
+        tools=tools_for(events),
+        archive=archive,
     )
     saved = _persist(
         conn,
@@ -197,11 +205,25 @@ def _rule_remind(conn, data_dir, route, key, event_ids, now) -> dict:
     )
 
 
-def _loop(data_dir, transcript, *, route, key, session_id, mode, tracked, state, execute, resume) -> dict:
+def _loop(
+    data_dir,
+    transcript,
+    *,
+    route,
+    key,
+    session_id,
+    mode,
+    tracked,
+    state,
+    execute,
+    resume,
+    tools,
+    archive,
+) -> dict:
     for _step in range(4):
         message = tracked(
-            [{"role": "system", "content": _system(data_dir)}, *transcript],
-            TOOLS,
+            [{"role": "system", "content": _system(data_dir, archive=archive)}, *transcript],
+            tools,
             mode=mode,
         )
         transcript.append(message)
@@ -221,7 +243,7 @@ def _loop(data_dir, transcript, *, route, key, session_id, mode, tracked, state,
                 return _from_reply(args.get("text") or "", route)
             if name == "stay_quiet":
                 return {"outcome": "silent", "detail": args.get("reason") or "stay_quiet"}
-            result = _host_tool(data_dir, name, args, state, execute)
+            result = _host_tool(data_dir, name, args, state, execute, allow_archive=archive)
             transcript.append(_tool_message(call["id"], result))
     if route.get("check") == "forecast" and not route.get("pointer"):
         return {"outcome": "silent", "detail": "步数用尽，没有新风险，不发"}
@@ -258,7 +280,21 @@ def _defer(session_id: str, key: str, args: dict, call_id: str) -> dict:
     }
 
 
-def _host_tool(data_dir: Path, name: str, args: dict, state: dict, execute) -> dict:
+def tools_for(events: list) -> list[dict]:
+    if _asks_for_archive(events):
+        return [TOOLS[0], TOOLS[1], ARCHIVE_TOOL, *TOOLS[2:]]
+    return list(TOOLS)
+
+
+def _asks_for_archive(events: list) -> bool:
+    for event in events:
+        body = event["body"] or ""
+        if "这几天" in body or "天气档案" in body:
+            return True
+    return False
+
+
+def _host_tool(data_dir: Path, name: str, args: dict, state: dict, execute, *, allow_archive: bool) -> dict:
     if name == "look_plot":
         return world.snapshot(data_dir, memory.pointers(data_dir))
     if name == "calc_dosage":
@@ -268,6 +304,8 @@ def _host_tool(data_dir: Path, name: str, args: dict, state: dict, execute) -> d
         state["host_tools"].append(result)
         return result
     if name == "analyze_weather":
+        if not allow_archive:
+            return {"error": "这一轮不问这几天的雨，不进临时容器。"}
         source = args.get("source") or ""
         if not source.strip():
             return {"error": "脚本是空的"}
@@ -419,8 +457,9 @@ def _render(events: list[sqlite3.Row]) -> str:
     return "\n".join(lines)
 
 
-def _system(data_dir: Path) -> str:
-    return SYSTEM + "\n\n" + memory.load_text(data_dir)
+def _system(data_dir: Path, *, archive: bool) -> str:
+    note = ARCHIVE_NOTE if archive else ""
+    return SYSTEM + "\n" + note + "\n" + memory.load_text(data_dir)
 
 
 def _parse_args(call: dict) -> dict:
