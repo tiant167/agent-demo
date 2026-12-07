@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 
 import pytest
 
-from desk import archive
+from desk import archive, sandbox
 from desk.dosage import calc_dosage
-from desk.inbox import counts
+from desk.inbox import USER_MESSAGE, counts, enqueue
 from desk.llm import ANALYSIS_SOURCE
-from desk.sandbox import docker_argv, docker_daemon, image_present, run_untrusted, stub_execute
+from desk.sandbox import (
+    PULL_TIMEOUT,
+    RUN_TIMEOUT,
+    docker_argv,
+    docker_daemon,
+    docker_execute,
+    image_present,
+    run_untrusted,
+    stub_execute,
+)
 from desk.store import plus, prepare, utc_now
 from desk.timer import arm_followup, tick
 from desk.worker import work_once
@@ -125,6 +136,174 @@ def test_docker_argv_is_a_short_lived_closed_container():
     assert "OPENAI_API_KEY" not in joined
     assert "python:3.12-alpine" in argv
     assert argv[-4:] == ["python", "-I", "-B", "/work/analyze.py"]
+
+
+def test_docker_timeout_returns_chinese_and_removes_the_container(monkeypatch, capsys):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((list(argv), kwargs.get("timeout")))
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "run"]:
+            assert kwargs.get("timeout") == RUN_TIMEOUT
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout") or 0)
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+    result = docker_execute("print(1)\n", "{}\n")
+    assert result["runner"] == "docker"
+    assert "超过" in result["error"]
+    assert "docker pull python:3.12-alpine" in result["error"]
+    assert RUN_TIMEOUT > 5
+    removed = [argv for argv, _timeout in calls if argv[:3] == ["docker", "rm", "-f"]]
+    assert removed == [["docker", "rm", "-f", f"desk-sbx-{os.getpid()}"]]
+    assert "临时容器" in capsys.readouterr().err
+
+
+def test_missing_image_is_pulled_before_any_run(monkeypatch, capsys):
+    commands = []
+
+    def fake_run(argv, **kwargs):
+        commands.append(argv[1])
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 1, "", "Error: No such image: python:3.12-alpine")
+        if argv[:2] == ["docker", "pull"]:
+            assert kwargs.get("timeout") == PULL_TIMEOUT
+            assert PULL_TIMEOUT > RUN_TIMEOUT
+            return subprocess.CompletedProcess(argv, 1, "", "pull failed")
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+    result = docker_execute("print(1)\n", "{}\n")
+    assert commands == ["image", "pull"]
+    assert "docker pull python:3.12-alpine" in result["error"]
+    assert "自动拉取也没成功" in result["error"]
+    assert "临时容器" in capsys.readouterr().err
+
+
+def test_pull_timeout_names_the_image(monkeypatch):
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 1, "", "Error: No such image: python:3.12-alpine")
+        if argv[:2] == ["docker", "pull"]:
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout") or 0)
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+    result = docker_execute("print(1)\n", "{}\n")
+    assert "拉取 python:3.12-alpine 超时" in result["error"]
+    assert "docker pull python:3.12-alpine" in result["error"]
+
+
+def test_docker_down_does_not_start_a_pull(monkeypatch):
+    commands = []
+
+    def fake_run(argv, **kwargs):
+        commands.append(argv[1])
+        return subprocess.CompletedProcess(
+            argv,
+            1,
+            "",
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+        )
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+    result = docker_execute("print(1)\n", "{}\n")
+    assert commands == ["image"]
+    assert "启动 Docker" in result["error"]
+    assert "docker pull python:3.12-alpine" in result["error"]
+
+
+def test_cached_image_runs_and_still_removes_the_container(monkeypatch):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["docker", "run"]:
+            stdout = json.dumps(
+                {"days": 1, "rainy_days": 1, "rain_mm": 12, "frost_days": 0, "env_keys": ["LANG", "PATH"]}
+            )
+            return subprocess.CompletedProcess(argv, 0, stdout, "")
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(sandbox.subprocess, "run", fake_run)
+    result = docker_execute("print(1)\n", "{}\n")
+    assert result["runner"] == "docker"
+    assert result["rain_mm"] == 12.0 or result["rain_mm"] == 12
+    assert ["docker", "rm", "-f", f"desk-sbx-{os.getpid()}"] in calls
+    assert not any(argv[1] == "pull" for argv in calls)
+
+
+def test_early_chat_does_not_offer_or_run_the_archive_tool(tmp_path):
+    data = tmp_path / "plot"
+    conn = prepare(data)
+    enqueue(conn, kind=USER_MESSAGE, body="叶子看着发黄", now=utc_now())
+    started = []
+
+    def runner(source, archive_text):
+        started.append(source)
+        return {"error": "不应该启动"}
+
+    def model(messages, tools, *, mode):
+        names = [item["function"]["name"] for item in tools]
+        assert "analyze_weather" not in names
+        assert "analyze_weather" not in messages[0]["content"].split("用工具：")[1].split("叶子、浇水")[0]
+        return {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {
+                        "name": "analyze_weather",
+                        "arguments": json.dumps({"source": "print(1)"}),
+                    },
+                }
+            ],
+        }
+
+    outcome = work_once(conn, data, mode="stub", model=model, sandbox_runner=runner)
+    assert started == []
+    assert outcome["sandbox"] is None
+    conn.close()
+
+
+def test_recent_rain_question_offers_the_archive_tool(tmp_path):
+    data = tmp_path / "plot"
+    conn = prepare(data)
+    enqueue(conn, kind=USER_MESSAGE, body="看看这几天的雨，这块地还要不要进。", now=utc_now())
+    seen = {}
+
+    def model(messages, tools, *, mode):
+        seen["names"] = [item["function"]["name"] for item in tools]
+        seen["system"] = messages[0]["content"]
+        return {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {
+                        "name": "reply_to_user",
+                        "arguments": json.dumps({"text": "老张，先别进地。"}),
+                    },
+                }
+            ],
+        }
+
+    work_once(conn, data, mode="stub", model=model)
+    assert "analyze_weather" in seen["names"]
+    assert "analyze_weather" in seen["system"]
+    conn.close()
 
 
 @pytest.mark.skipif(not docker_daemon(), reason="需要本机 Docker daemon")
