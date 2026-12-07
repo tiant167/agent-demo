@@ -97,6 +97,12 @@ def stub_complete(messages: list[dict]) -> dict:
         if "look_plot" not in called:
             return _tool("look_plot", {}, len(called))
         if _forecast_is_new(tool_payloads):
+            if _rain_without_frost(tool_payloads):
+                return _tool(
+                    "reply_to_user",
+                    {"text": "老张，这块地在下雨。先别进地打药，等雨停了再看。"},
+                    len(called),
+                )
             return _tool(
                 "reply_to_user",
                 {"text": "老张，今夜这块番茄地会降到 8°C。已经打上的药别再叠一遍，明天先别进地打第二遍。"},
@@ -214,6 +220,15 @@ def _tool(name: str, arguments: dict, n: int) -> dict:
             }
         ],
     }
+
+
+def _rain_without_frost(payloads: list[str]) -> bool:
+    for raw in payloads:
+        data = json.loads(raw)
+        weather = data.get("weather") or {}
+        if weather.get("rain") and not weather.get("frost_risk"):
+            return True
+    return False
 
 
 def _forecast_is_new(payloads: list[str]) -> bool:

@@ -118,7 +118,11 @@ def discover(root: Path) -> list[Path]:
     found = []
     if _is_scene(data):
         found.append(data)
-    children = [child for child in data.iterdir() if child.is_dir() and _is_scene(child)]
+    children = [
+        child
+        for child in data.iterdir()
+        if child.is_dir() and child.name != "panel" and _is_scene(child)
+    ]
     children.sort(key=lambda path: (SCENE_ORDER.get(path.name, 100), path.name))
     return found + children
 

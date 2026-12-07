@@ -47,6 +47,7 @@ PHASE = {
 FORECAST = {
     "calm-morning": "清晨，没有霜也没有雨",
     "cool-night": "今夜会降温",
+    "rain-today": "今天下雨",
 }
 
 POINTER = {
