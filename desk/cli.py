@@ -56,14 +56,15 @@ def main(argv: list[str] | None = None) -> int:
     demo.add_argument("name", choices=[*SCENARIOS, "all"])
     _add_mode(demo)
 
-    dashboard = sub.add_parser("dashboard", help="本机打开控制面观察页，不跑模型")
+    dashboard = sub.add_parser("dashboard", help="打开老张的控制面板")
     dashboard.add_argument("--port", type=int, default=8765)
+    dashboard.add_argument("--stub", action="store_true", help="即使写了密钥，也用本地固定回答")
 
     args = parser.parse_args(argv)
     if args.command == "dashboard":
         from desk.dashboard import serve
 
-        serve(port=args.port)
+        serve(port=args.port, stub=args.stub)
         return 0
     try:
         return _dispatch(args)

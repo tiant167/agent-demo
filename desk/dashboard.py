@@ -1,8 +1,9 @@
-"""Local teaching page. It reads data/ and does not run the worker."""
+"""本机控制面板。聊天和开关都走控制面；已经跑过的演示在 /scenes。"""
 
 from __future__ import annotations
 
 import json
+import os
 import threading
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,19 +11,20 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from desk.observe import read_board
+from desk.panel import Panel
 from desk.words import KIND, OUTCOME, PHASE, SHAPE, STATUS, TIMER_KIND, forecast_name, label, pointer_name
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 
 
-def serve(*, root: Path | None = None, port: int = DEFAULT_PORT) -> None:
+def serve(*, root: Path | None = None, port: int = DEFAULT_PORT, stub: bool = False) -> None:
     base = root or Path.cwd()
-    server = open_server(base, port)
+    server = open_server(base, port, mode=resolve_dashboard_mode(stub=stub))
     actual = server.server_address[1]
-    print(f"观察页 http://{HOST}:{actual}")
-    print(f"数据目录 {base / 'data'}")
-    print("另开终端：python3 -m desk demo all --stub")
+    print(f"控制面板 http://{HOST}:{actual}")
+    print("用老张的口气写一句话，或按今夜会降温、下雨、清晨检查到期、安全间隔到期、点头、拒绝。")
+    print(f"已经跑过的演示在 http://{HOST}:{actual}/scenes")
     thread = server._desk_thread
     try:
         thread.join()
@@ -34,8 +36,14 @@ def serve(*, root: Path | None = None, port: int = DEFAULT_PORT) -> None:
         thread.join(timeout=2)
 
 
-def open_server(root: Path, port: int = 0) -> ThreadingHTTPServer:
-    handler = _handler(root.resolve())
+def resolve_dashboard_mode(*, stub: bool) -> str:
+    if stub or not os.environ.get("OPENAI_API_KEY", "").strip():
+        return "stub"
+    return "live"
+
+
+def open_server(root: Path, port: int = 0, mode: str | None = None) -> ThreadingHTTPServer:
+    handler = _handler(root.resolve(), mode or resolve_dashboard_mode(stub=False))
     try:
         server = ThreadingHTTPServer((HOST, port), handler)
     except OSError as exc:
@@ -46,15 +54,19 @@ def open_server(root: Path, port: int = 0) -> ThreadingHTTPServer:
     return server
 
 
-def _handler(root: Path):
+def _handler(root: Path, mode: str):
+    panel = Panel(root / "data" / "panel", mode)
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             path = urlparse(self.path).path
-            if path == "/api/state":
-                body = json.dumps(read_board(root), ensure_ascii=False).encode("utf-8")
-                self._send(200, "application/json; charset=utf-8", body)
+            if path == "/api/panel":
+                self._json(panel.snapshot())
                 return
-            if path in ("/", "/view"):
+            if path == "/api/scenes":
+                self._json(read_board(root))
+                return
+            if path in ("/scenes", "/view"):
                 board = render_board(read_board(root))
                 if path == "/view":
                     self._send(200, "text/html; charset=utf-8", board.encode("utf-8"))
@@ -62,7 +74,39 @@ def _handler(root: Path):
                 page = render_page(board)
                 self._send(200, "text/html; charset=utf-8", page.encode("utf-8"))
                 return
+            if path == "/panel/view":
+                page = render_panel(panel.snapshot())
+                self._send(200, "text/html; charset=utf-8", page.encode("utf-8"))
+                return
+            if path in ("/", "/panel"):
+                page = render_panel_page(panel.snapshot())
+                self._send(200, "text/html; charset=utf-8", page.encode("utf-8"))
+                return
             self._send(404, "text/plain; charset=utf-8", "没有这一页".encode("utf-8"))
+
+        def do_POST(self):
+            path = urlparse(self.path).path
+            try:
+                payload = _read_json(self)
+            except ValueError:
+                self._json({"ok": False, "error": "这句话没有读懂。"})
+                return
+            try:
+                if path == "/api/chat":
+                    result = panel.say(str(payload.get("text") or ""))
+                elif path == "/api/event":
+                    result = panel.trigger(str(payload.get("name") or ""))
+                else:
+                    self._send(404, "text/plain; charset=utf-8", "没有这一页".encode("utf-8"))
+                    return
+            except Exception as exc:
+                self._json({"ok": False, "error": _public_error(exc)})
+                return
+            self._json(result)
+
+        def _json(self, payload: dict) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self._send(200, "application/json; charset=utf-8", body)
 
         def _send(self, status: int, content_type: str, body: bytes) -> None:
             self.send_response(status)
@@ -76,6 +120,216 @@ def _handler(root: Path):
             return
 
     return Handler
+
+
+def _read_json(handler: BaseHTTPRequestHandler) -> dict:
+    length = int(handler.headers.get("Content-Length", "0") or 0)
+    if length < 0 or length > 100_000:
+        raise ValueError
+    raw = handler.rfile.read(length) if length else b""
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ValueError
+    if not isinstance(data, dict):
+        raise ValueError
+    return data
+
+
+def _public_error(exc: Exception) -> str:
+    text = str(exc).strip() or "这一轮没有完成。"
+    secret = os.environ.get("OPENAI_API_KEY", "").strip()
+    token = os.environ.get("DESK_OUTBOUND_TOKEN", "").strip()
+    for hidden in (secret, token):
+        if hidden:
+            text = text.replace(hidden, "")
+    return text[:300]
+
+
+def render_panel_page(state: dict) -> str:
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>老张的番茄地 · 控制面</title>
+<style>
+:root {{ color-scheme: light; }}
+* {{ box-sizing: border-box; }}
+body {{ margin: 0; background: #f3efe4; color: #1d1a15; font: 16px/1.5 "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC", sans-serif; }}
+header.top {{ background: #243024; color: #f3efe4; padding: 16px 22px; }}
+header.top h1 {{ margin: 0 0 4px; font-size: 22px; }}
+header.top p {{ margin: 0; }}
+.layout {{ display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(260px, 0.8fr); gap: 16px; padding: 16px 22px 40px; }}
+.chat, aside {{ min-width: 0; background: #fffdf8; border: 1px solid #ddd4c4; border-radius: 8px; padding: 14px; }}
+#log {{ min-height: 280px; }}
+.line {{ margin: 8px 0; padding: 8px 10px; border-radius: 8px; }}
+.line.farmer {{ background: #efe6d4; }}
+.line.plane {{ background: #e7f0e4; }}
+form {{ display: flex; gap: 8px; margin-top: 12px; }}
+input {{ flex: 1; min-width: 0; font: inherit; padding: 8px; border: 1px solid #ddd4c4; border-radius: 6px; }}
+button {{ font: inherit; padding: 8px 12px; border: 0; border-radius: 6px; background: #243024; color: #f3efe4; cursor: pointer; white-space: nowrap; }}
+form button {{ flex: none; }}
+.controls {{ display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 14px; }}
+.item {{ padding: 8px 0; border-bottom: 1px solid #ece4d6; }}
+.item p {{ margin: 2px 0; }}
+.controls button {{ background: #5c4a32; }}
+.mode {{ font-weight: 650; }}
+.muted {{ color: #6d655b; font-size: 13px; }}
+table {{ width: 100%; border-collapse: collapse; font-size: 14px; }}
+th, td {{ text-align: left; vertical-align: top; padding: 4px 6px; border-bottom: 1px solid #ece4d6; }}
+@media (max-width: 800px) {{
+  header.top {{ padding: 14px 12px; }}
+  .layout {{ grid-template-columns: 1fr; padding: 12px; }}
+}}
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>老张 · 东边这块番茄地</h1>
+  <p>在这里跟控制面说话，或按下右边的事。每一句都会先进入待办，再决定要不要推理。</p>
+</header>
+<div id="desk">
+{render_panel(state)}
+</div>
+<script>
+async function refresh() {{
+  const html = await (await fetch("/panel/view", {{cache: "no-store"}})).text();
+  const holder = document.createElement("div");
+  holder.innerHTML = html;
+  for (const id of ["log", "side"]) {{
+    const next = holder.querySelector("#" + id);
+    const cur = document.querySelector("#" + id);
+    if (next && cur) cur.replaceWith(next);
+  }}
+  bind();
+}}
+async function post(url, body) {{
+  const response = await fetch(url, {{
+    method: "POST",
+    headers: {{"Content-Type": "application/json"}},
+    body: JSON.stringify(body)
+  }});
+  const data = await response.json();
+  await refresh();
+  const note = document.querySelector("#notice");
+  if (note) note.textContent = data.error || "";
+}}
+function bind() {{
+  const form = document.querySelector("#say");
+  if (form && !form.dataset.bound) {{
+    form.dataset.bound = "1";
+    form.addEventListener("submit", (event) => {{
+      event.preventDefault();
+      const input = form.querySelector("input");
+      const text = input.value;
+      input.value = "";
+      post("/api/chat", {{text}});
+    }});
+  }}
+  document.querySelectorAll("[data-event]").forEach((button) => {{
+    if (button.dataset.bound) return;
+    button.dataset.bound = "1";
+    button.addEventListener("click", () => post("/api/event", {{name: button.dataset.event}}));
+  }});
+}}
+bind();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
+"""
+
+
+def render_panel(state: dict) -> str:
+    chat = []
+    for line in state.get("chat") or []:
+        kind = "farmer" if line.get("who") == "老张" else "plane"
+        chat.append(
+            f'<p class="line {kind}"><span class="muted">{escape(str(line.get("who") or ""))}</span><br>'
+            f'{escape(str(line.get("text") or ""))}</p>'
+        )
+    if not chat:
+        chat.append('<p class="muted">还没有对话。你可以用老张的口气写一句。</p>')
+    last = state.get("last_round") or {}
+    if last:
+        calls = int(last.get("model_calls") or 0)
+        if state.get("mode") == "live":
+            call_text = f"叫了模型 {calls} 次。"
+        else:
+            call_text = f"固定回答 {calls} 次。"
+        round_text = (
+            f'{escape(str(last.get("shape_label") or ""))}。'
+            f"{call_text}"
+            f'{escape(str(last.get("reason") or ""))}'
+        )
+    else:
+        round_text = "还没有醒来过。"
+    inbox_rows = []
+    for row in state.get("inbox") or []:
+        meta = f"{row.get('status_label') or ''} · {row.get('kind_label') or ''}"
+        inbox_rows.append(_item(meta, str(row.get("body") or "")))
+    inbox_html = "".join(inbox_rows) or '<p class="muted">待办是空的。</p>'
+    timer_rows = []
+    for row in state.get("timers") or []:
+        meta = f"{row.get('phase_label') or ''} · {row.get('kind_label') or ''} · {_clock(row.get('due_at'))}"
+        timer_rows.append(_item(meta, str(row.get("note") or "")))
+    timer_html = "".join(timer_rows) or '<p class="muted">没有定时提醒。</p>'
+    weather = (
+        f"预报：{escape(str(state.get('forecast') or ''))}。"
+        f"最低温 {escape(str(state.get('low_c') if state.get('low_c') is not None else '—'))} °C。"
+        f"霜：{'有' if state.get('frost') else '无'}。雨：{'有' if state.get('rain') else '无'}。"
+    )
+    return f"""<div id="panel" class="layout">
+<section class="chat">
+  <h2>跟老张说话</h2>
+  <div id="log">{''.join(chat)}</div>
+  <form id="say">
+    <input name="text" autocomplete="off" placeholder="例如：叶子看着发黄">
+    <button type="submit">发给控制面</button>
+  </form>
+  <p id="notice" class="muted"></p>
+</section>
+<aside id="side">
+  <p class="mode">当前回答：{escape(str(state.get('mode_label') or ''))}</p>
+  <p>{weather}</p>
+  <div class="controls">
+    <button type="button" data-event="frost">今夜会降温</button>
+    <button type="button" data-event="rain">下雨</button>
+    <button type="button" data-event="morning">清晨检查到期</button>
+    <button type="button" data-event="safety">安全间隔到期</button>
+    <button type="button" data-event="approve">点头</button>
+    <button type="button" data-event="deny">拒绝</button>
+  </div>
+  <h3>这一轮</h3>
+  <p>{round_text}</p>
+  <h3>待办</h3>
+  {inbox_html}
+  <h3>定时提醒</h3>
+  {timer_html}
+</aside>
+</div>"""
+
+
+def _item(meta: str, body: str) -> str:
+    return (
+        '<div class="item">'
+        f'<p class="muted">{escape(meta)}</p>'
+        f"<p>{escape(body)}</p>"
+        "</div>"
+    )
+
+
+def _clock(value: object) -> str:
+    text = str(value or "")
+    if "T" not in text:
+        return text
+    day, rest = text.split("T", 1)
+    clock = rest.split("+")[0].split(".")[0]
+    hour, minute, *_rest = clock.split(":")
+    return f"{day} {hour}:{minute}"
 
 
 def render_page(board_html: str) -> str:

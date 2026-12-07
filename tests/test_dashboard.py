@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import urllib.request
 
-from desk.dashboard import open_server, render_board
+import sqlite3
+
+from desk.dashboard import open_server, render_board, resolve_dashboard_mode
 from desk.scenarios import (
     scenario_burst,
     scenario_defer,
@@ -28,8 +30,8 @@ def test_dashboard_explains_the_late_question_and_the_morning_timer(tmp_path):
     scenario_quiet(tmp_path / "data" / "quiet", mode="stub")
     server = open_server(tmp_path)
     try:
-        board = json.loads(_get(server, "/api/state"))
-        html = _get(server, "/")
+        board = json.loads(_get(server, "/api/scenes"))
+        html = _get(server, "/scenes")
     finally:
         _stop(server)
 
@@ -89,8 +91,8 @@ def test_dashboard_surfaces_routes_that_do_not_call_the_model(tmp_path):
     server = open_server(tmp_path)
     try:
         assert server.server_address[0] == "127.0.0.1"
-        board = json.loads(_get(server, "/api/state"))
-        html = _get(server, "/")
+        board = json.loads(_get(server, "/api/scenes"))
+        html = _get(server, "/scenes")
     finally:
         _stop(server)
 
@@ -132,8 +134,8 @@ def test_dashboard_surfaces_host_tool_and_docker_sandbox(tmp_path, monkeypatch):
     scenario_sandbox(tmp_path / "data" / "sandbox", mode="stub")
     server = open_server(tmp_path)
     try:
-        raw = _get(server, "/api/state")
-        html = _get(server, "/")
+        raw = _get(server, "/api/scenes")
+        html = _get(server, "/scenes")
     finally:
         _stop(server)
 
@@ -178,6 +180,83 @@ def test_dashboard_surfaces_host_tool_and_docker_sandbox(tmp_path, monkeypatch):
         assert secret not in blob
 
 
+def test_typed_chat_becomes_a_real_user_message(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "panel-key-should-not-appear")
+    monkeypatch.setenv("DESK_OUTBOUND_TOKEN", "panel-token-should-not-appear")
+    server = open_server(tmp_path, mode="stub")
+    try:
+        page = _get(server, "/")
+        sent = _post(server, "/api/chat", {"text": "叶子看着发黄"})
+        html = _get(server, "/")
+    finally:
+        _stop(server)
+
+    assert "本地固定回答" in page
+    assert "发给控制面" in page
+    assert "今夜会降温" in page
+    for forbidden in ("worker", "宿主", "inbox", "outbox", "schedule_due"):
+        assert forbidden not in page
+        assert forbidden not in html
+
+    assert sent["ok"] is True
+    assert any(row["kind"] == "user_message" and row["body"] == "叶子看着发黄" for row in sent["inbox"])
+    assert any(row["who"] == "老张" and row["text"] == "叶子看着发黄" for row in sent["chat"])
+    assert any(row["who"] == "控制面" and "叶子发黄" in row["text"] for row in sent["chat"])
+    assert sent["last_round"]["shape"] == "react"
+    assert "叶子看着发黄" in html
+
+    db = sqlite3.connect(tmp_path / "data" / "panel" / "desk.sqlite")
+    row = db.execute(
+        "SELECT kind, body FROM inbox WHERE kind = 'user_message'"
+    ).fetchone()
+    db.close()
+    assert row == ("user_message", "叶子看着发黄")
+    blob = json.dumps(sent, ensure_ascii=False) + html
+    assert "panel-key-should-not-appear" not in blob
+    assert "panel-token-should-not-appear" not in blob
+
+
+def test_frost_warning_arms_and_fires_the_control_plane(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "panel-key-should-not-appear")
+    server = open_server(tmp_path, mode="stub")
+    try:
+        body = _post(server, "/api/event", {"name": "frost"})
+        idle = _post(server, "/api/event", {"name": "approve"})
+    finally:
+        _stop(server)
+
+    assert body["ok"] is True
+    assert body["frost"] is True
+    assert body["forecast"] == "今夜会降温"
+    assert any(row["kind"] == "followup_due" and "今夜会降温" in row["body"] for row in body["inbox"])
+    assert any(row["kind"] == "followup" and row["phase"] == "done" for row in body["timers"])
+    assert any("8°C" in row["body"] for row in body["outbox"])
+    assert body["last_round"]["shape"] == "react"
+    assert body["last_round"]["shape_label"] == "需要推理"
+
+    db = sqlite3.connect(tmp_path / "data" / "panel" / "desk.sqlite")
+    fired = db.execute(
+        "SELECT kind, status, note FROM timers WHERE note LIKE '%今夜会降温%'"
+    ).fetchone()
+    queued = db.execute(
+        "SELECT kind FROM inbox WHERE kind = 'followup_due'"
+    ).fetchone()
+    db.close()
+    assert fired[0] == "followup"
+    assert fired[1] == "done"
+    assert queued[0] == "followup_due"
+    assert idle["ok"] is False
+    assert "没有等你点头" in idle["error"]
+
+
+def test_dashboard_uses_live_only_when_a_key_is_configured(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    assert resolve_dashboard_mode(stub=False) == "stub"
+    monkeypatch.setenv("OPENAI_API_KEY", "present")
+    assert resolve_dashboard_mode(stub=False) == "live"
+    assert resolve_dashboard_mode(stub=True) == "stub"
+
+
 def _scene(board: dict, name: str) -> dict:
     return next(scene for scene in board["scenes"] if scene["name"] == name)
 
@@ -188,8 +267,19 @@ def _wake(scene: dict, *, shape: str) -> dict:
 
 def _get(server, path: str) -> str:
     url = f"http://127.0.0.1:{server.server_address[1]}{path}"
-    with urllib.request.urlopen(url, timeout=5) as response:
+    with urllib.request.urlopen(url, timeout=20) as response:
         return response.read().decode("utf-8")
+
+
+def _post(server, path: str, payload: dict) -> dict:
+    url = f"http://127.0.0.1:{server.server_address[1]}{path}"
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return json.loads(response.read().decode("utf-8"))
 
 
 def _stop(server) -> None:
