@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import urllib.error
@@ -148,21 +149,38 @@ def live_complete(messages: list[dict], tools: list[dict]) -> dict:
 
 
 def normalize_message(message: dict) -> dict:
-    calls = []
-    for call in message.get("tool_calls") or []:
-        function = call.get("function") or {}
-        calls.append(
-            {
-                "id": call.get("id") or f"call-{uuid.uuid4().hex[:8]}",
-                "type": "function",
-                "function": {
-                    "name": function.get("name"),
-                    "arguments": function.get("arguments") or "{}",
-                },
-            }
-        )
+    calls = [_normalize_tool_call(call) for call in message.get("tool_calls") or []]
     content = _content_text(message.get("content"))
-    return {"role": "assistant", "content": content or None, "tool_calls": calls}
+    normalized = {"role": "assistant", "content": content or None, "tool_calls": calls}
+    # Some compatible endpoints attach a signature to the whole message.
+    # Keep it only when the provider actually sent one.
+    extra = message.get("extra_content")
+    if isinstance(extra, dict) and extra:
+        normalized["extra_content"] = copy.deepcopy(extra)
+    return normalized
+
+
+def _normalize_tool_call(call: dict) -> dict:
+    function = call.get("function") or {}
+    kept_function = {
+        "name": function.get("name"),
+        "arguments": function.get("arguments") or "{}",
+    }
+    if function.get("thought_signature"):
+        kept_function["thought_signature"] = function["thought_signature"]
+    kept = {
+        "id": call.get("id") or f"call-{uuid.uuid4().hex[:8]}",
+        "type": "function",
+        "function": kept_function,
+    }
+    # Gemini's OpenAI-compatible chat API puts this next to the function call
+    # and rejects the following turn with 400 if it is dropped.
+    extra = call.get("extra_content")
+    if isinstance(extra, dict) and extra:
+        kept["extra_content"] = copy.deepcopy(extra)
+    if call.get("thought_signature"):
+        kept["thought_signature"] = call["thought_signature"]
+    return kept
 
 
 def _content_text(content: object) -> str:
