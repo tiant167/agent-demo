@@ -5,8 +5,15 @@ from __future__ import annotations
 import json
 import urllib.request
 
-from desk.dashboard import open_server
-from desk.scenarios import scenario_defer, scenario_nomodel, scenario_sandbox, scenario_timer
+from desk.dashboard import open_server, render_board
+from desk.scenarios import (
+    scenario_burst,
+    scenario_defer,
+    scenario_nomodel,
+    scenario_quiet,
+    scenario_sandbox,
+    scenario_timer,
+)
 
 SECRETS = (
     "secret-token-not-for-sandbox",
@@ -14,6 +21,66 @@ SECRETS = (
     "host-only-send-token",
     "local-sim-token",
 )
+
+
+def test_dashboard_explains_the_late_question_and_the_morning_timer(tmp_path):
+    scenario_burst(tmp_path / "data" / "burst", mode="stub")
+    scenario_quiet(tmp_path / "data" / "quiet", mode="stub")
+    server = open_server(tmp_path)
+    try:
+        board = json.loads(_get(server, "/api/state"))
+        html = _get(server, "/")
+    finally:
+        _stop(server)
+
+    burst = _scene(board, "burst")
+    late = next(row for row in burst["inbox"] if "明天早上" in row["body"])
+    assert late["created_at"] > min(row["created_at"] for row in burst["inbox"] if row["kind"] == "user_message")
+    assert any("别进地" in row["body"] for row in burst["outbox"])
+    assert "前一批已经领走之后才到" in html
+    assert "这是下一轮" not in html
+
+    quiet = _scene(board, "quiet")
+    assert quiet["timers"]
+    assert quiet["timers"][0]["kind"] == "schedule"
+    assert quiet["timers"][0]["phase"] == "not_due"
+    assert any(row["kind"] == "schedule_due" for row in quiet["inbox"])
+    assert "周期性检查" in html
+    assert "清晨看天气和这块番茄地" in html
+    assert "schedule_due" not in html
+    assert "宿主" not in html
+    assert "worker" not in html
+    assert "没有定时器" not in html
+    assert "只看已经写下的记录，不替控制面做事，也不叫模型" in html
+    assert "没有定时提醒。" in html
+
+
+def test_dashboard_empty_reminders_use_plain_chinese():
+    html = render_board(
+        {
+            "scenes": [
+                {
+                    "name": "empty",
+                    "letter": "·",
+                    "title": "还没有提醒",
+                    "world": None,
+                    "archive": [],
+                    "told": [],
+                    "progress": None,
+                    "trace": [{"kind": "tick", "checked": []}],
+                    "timers": [],
+                    "inbox": [],
+                    "outbox": [],
+                    "sessions": [],
+                    "delivered": [],
+                    "error": None,
+                }
+            ]
+        }
+    )
+    assert html.count("没有定时提醒。") == 2
+    assert "没有定时器" not in html
+    assert "worker" not in html
 
 
 def test_dashboard_surfaces_routes_that_do_not_call_the_model(tmp_path):
@@ -53,7 +120,7 @@ def test_dashboard_surfaces_routes_that_do_not_call_the_model(tmp_path):
     assert remind["model_calls"] == 0
     assert remind["model_called"] is False
     assert _wake(timer, shape="skip")["model_calls"] == 0
-    assert "未到期，不写入 inbox" in html
+    assert "还没到点，先不动" in html
     assert 'data-due="true" data-fired="true"' in html
     assert 'data-shape="rule_remind" data-outcome="message" data-model-calls="0"' in html
 

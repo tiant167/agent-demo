@@ -13,8 +13,8 @@ from pathlib import Path
 from desk.inbox import APPROVAL_RESULT, enqueue
 from desk.world import deliver
 
-APPROVE_TEXT = "批准结果：允许发送"
-DENY_TEXT = "批准结果：拒绝"
+APPROVE_TEXT = "老张点头，可以发送"
+DENY_TEXT = "老张拒绝，不要发送"
 
 
 def execute_send(data_dir: Path, text: str) -> dict:

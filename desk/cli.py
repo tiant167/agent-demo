@@ -14,6 +14,7 @@ from desk.scenarios import SCENARIOS, DemoFailure
 from desk.store import plus, prepare, utc_now
 from desk.timer import arm_followup, arm_schedule, list_timers, tick
 from desk.worker import SimulatedCrash, WorkerBusy, work_once, work_until_idle
+from desk.words import OUTCOME, SHAPE, STATUS, TIMER_KIND, label
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -23,7 +24,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("init", help="创建本地数据目录")
 
-    enqueue_parser = sub.add_parser("enqueue", help="写一条 inbox 事件，不跑模型")
+    enqueue_parser = sub.add_parser("enqueue", help="写一条待办，不叫模型")
     enqueue_parser.add_argument("text")
     enqueue_parser.add_argument("--kind", default=USER_MESSAGE)
 
@@ -36,20 +37,20 @@ def main(argv: list[str] | None = None) -> int:
     schedule.add_argument("--in", dest="delay", type=int, default=0, help="首次到期秒数")
     schedule.add_argument("--note", required=True)
 
-    sub.add_parser("tick", help="把到期定时器写进 inbox，不跑模型")
+    sub.add_parser("tick", help="把到点的提醒写成待办，不叫模型")
 
-    work = sub.add_parser("work", help="单个 worker 处理 inbox")
+    work = sub.add_parser("work", help="醒来处理一轮待办")
     work.add_argument("--once", action="store_true")
     work.add_argument("--lease-seconds", type=int, default=30)
     work.add_argument("--crash-after", choices=("after_lease", "after_effect"))
     _add_mode(work)
 
-    approve = sub.add_parser("approve", help="把批准写进 inbox，不直接发送")
+    approve = sub.add_parser("approve", help="把点头写成一条待办，不直接发送")
     approve.add_argument("approval_id")
-    deny = sub.add_parser("deny", help="把拒绝写进 inbox")
+    deny = sub.add_parser("deny", help="把拒绝写成一条待办")
     deny.add_argument("approval_id")
 
-    sub.add_parser("status", help="看 inbox、定时器、outbox、session")
+    sub.add_parser("status", help="看待办、定时提醒、要发给老张的话")
 
     demo = sub.add_parser("demo", help="跑一个讲故事用的场景")
     demo.add_argument("name", choices=[*SCENARIOS, "all"])
@@ -109,14 +110,19 @@ def _dispatch(args: argparse.Namespace) -> int:
         if args.command == "tick":
             fired = tick(conn, now=utc_now())
             if not fired:
-                print("没有到期的定时器")
+                print("没有到点的提醒")
                 return 0
             for item in fired:
-                print(f"{item['kind']} {item['timer_id']} → inbox {item['event_id']}")
+                if item.get("archived") and not item.get("created"):
+                    print(f"到点了，已把天气记进档案 {item['timer_id']}")
+                elif item.get("event_id"):
+                    print(f"到点了，写成待办 {item['event_id']}（{label(TIMER_KIND, item['kind'])}）")
+                else:
+                    print(f"到点了 {item['timer_id']}")
             return 0
         if args.command == "work":
             mode = resolve_mode(args)
-            print(f"模型：{mode}")
+            print("回答方式：本地固定回答" if mode == "stub" else "回答方式：真实接口")
             if args.once:
                 outcome = work_once(
                     conn,
@@ -142,7 +148,7 @@ def _dispatch(args: argparse.Namespace) -> int:
                 decision=decision,
                 now=utc_now(),
             )
-            print(f"已写入 {event_id}。下一步：python -m desk work --once")
+            print(f"已写成待办 {event_id}。下一步：python3 -m desk work --once")
             return 0
         if args.command == "status":
             _print_status(conn, data_dir)
@@ -171,21 +177,24 @@ def _print_status(conn, data_dir: Path) -> None:
     found = counts(conn)
     print(f"数据目录 {data_dir}")
     print(
-        f"inbox  pending={found['pending']} leased={found['leased']} done={found['done']}"
+        f"待办  待处理={found['pending']} 处理中={found['leased']} 已完成={found['done']}"
     )
     timers = list_timers(conn)
-    print("timers" if timers else "timers  （无）")
+    print("定时提醒" if timers else "定时提醒  （没有）")
     for row in timers:
-        print(f"  {row['id']} {row['kind']} {row['status']} due={row['due_at']} {row['note']}")
-    for kind, label in (("message", "给用户的消息"), ("approval", "待批准")):
+        print(
+            f"  {label(TIMER_KIND, row['kind'])} {label(STATUS, row['status'])} "
+            f"到期 {row['due_at']} {row['note']}"
+        )
+    for kind, caption in (("message", "要发给老张的话"), ("approval", "等老张点头的方案")):
         rows = by_kind(conn, kind)
-        print(f"outbox {label} {len(rows)}")
+        print(f"{caption} {len(rows)} 条")
         for row in rows:
-            print(f"  {row['id']} {row['body']}")
+            print(f"  {row['body']}")
     sessions = conn.execute("SELECT id, status FROM sessions ORDER BY id").fetchall()
-    print("sessions" if sessions else "sessions  （无）")
+    print("进行中的事" if sessions else "进行中的事  （没有）")
     for row in sessions:
-        print(f"  {row['id']} {row['status']}")
+        print(f"  {label(STATUS, row['status'])}")
     progress = data_dir / "memory" / "progress.json"
     if progress.exists():
         print(progress.read_text(encoding="utf-8").rstrip())
@@ -193,16 +202,15 @@ def _print_status(conn, data_dir: Path) -> None:
 
 def _format_outcome(outcome: dict | None) -> str:
     if outcome is None:
-        return "没有待处理事件，worker 继续睡"
-    events = ",".join(outcome["event_ids"])
+        return "没有待处理的事，继续睡"
     extra = ""
-    if outcome["outcome"] == "replay":
-        extra = f" stored={outcome['stored_outcome']}"
     if outcome.get("approval_id"):
-        extra += f" approval={outcome['approval_id']}"
+        extra = f" 编号 {outcome['approval_id']}。"
     return (
-        f"分流={outcome.get('shape')} 模型调用={outcome.get('model_calls')} "
-        f"outcome={outcome['outcome']}{extra} events={events} {outcome['detail']}"
+        f"怎么处理：{label(SHAPE, outcome.get('shape'))}。"
+        f"叫了模型 {outcome.get('model_calls')} 次。"
+        f"结果：{label(OUTCOME, outcome.get('outcome'))}。"
+        f"{extra}{outcome['detail']}"
     )
 
 
