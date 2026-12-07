@@ -10,28 +10,10 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from desk.observe import read_board
+from desk.words import KIND, OUTCOME, PHASE, SHAPE, STATUS, TIMER_KIND, forecast_name, label, pointer_name
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
-
-SHAPE_LABEL = {
-    "skip": "skip · 跳过",
-    "rule_remind": "rule_remind · 规则提醒",
-    "replay": "replay · 重放",
-    "react": "react · 推理",
-    "resume": "resume · 先执行再说话",
-}
-OUTCOME_LABEL = {
-    "message": "发给老张",
-    "silent": "保持沉默",
-    "approval": "请求批准",
-    "replay": "重放，不另发",
-}
-PHASE_LABEL = {
-    "not_due": "未到期",
-    "due": "已到期",
-    "done": "已结束",
-}
 
 
 def serve(*, root: Path | None = None, port: int = DEFAULT_PORT) -> None:
@@ -142,7 +124,7 @@ th, td {{ text-align: left; vertical-align: top; padding: 4px 6px; border-bottom
 <header class="top">
   <h1>老张东边这块番茄地</h1>
   <p>控制面观察页。它只读 <code>data/</code>，不跑 worker，也不叫模型。大约每秒刷新。</p>
-  <p class="legend">先看分流。skip、rule_remind、replay 的模型调用是 0。兑药公式在宿主上。模型现写的脚本进短命容器，环境只剩 LANG 和 PATH，网络 none。今天的雨由宿主 tick 写入档案。发送发生在宿主上。</p>
+  <p class="legend">先看这一轮要不要推理。不必再处理、按规则提醒、按上次结果重做，这三种都不叫模型。兑药用的是控制面里写好的公式。模型当场写的脚本放进临时容器，容器没有网络，跑完就关掉。今天的雨由控制面记进档案。话和打药方案都由控制面交给老张。</p>
 </header>
 <main>
 {board_html}
@@ -201,12 +183,12 @@ def _scene(scene: dict) -> str:
     parts.append(_archive_table(scene.get("archive") or []))
     parts.append(_memory(scene))
     parts.append("<h3>时间线</h3>")
-    parts.append(_trace(scene.get("trace") or []))
-    parts.append("<h3>定时器</h3>")
+    parts.append(_trace(scene.get("trace") or [], scene.get("inbox") or []))
+    parts.append("<h3>定时提醒</h3>")
     parts.append(_timers(scene.get("timers") or []))
-    parts.append("<h3>inbox</h3>")
+    parts.append("<h3>待办</h3>")
     parts.append(_inbox(scene.get("inbox") or []))
-    parts.append("<h3>outbox 与宿主发送</h3>")
+    parts.append("<h3>要发给老张的话</h3>")
     parts.append(_outbox(scene))
     parts.append("</section>")
     return "".join(parts)
@@ -227,7 +209,7 @@ def _world(plot: dict | None) -> str:
         ("面积", f"{plot.get('area_mu')} 亩"),
         ("生育期", plot.get("stage")),
         ("土壤", plot.get("soil")),
-        ("预报", weather.get("forecast_id")),
+        ("预报", forecast_name(weather.get("forecast_id"))),
         ("最低温", f"{weather.get('low_c')} °C"),
         ("霜", frost),
         ("雨", rain),
@@ -258,7 +240,7 @@ def _archive_table(rows: list[dict]) -> str:
         )
     return (
         "<h3>天气档案</h3>"
-        '<p class="muted">这份文件在宿主上。tick 追加今天。容器只拿到只读副本。</p>'
+        '<p class="muted">这份档案放在控制面里。到点之后，控制面把今天的天气补上一行。临时容器只能读一份副本。</p>'
         "<table><thead><tr><th>日期</th><th>最低温</th><th>雨量毫米</th><th>霜</th></tr></thead>"
         f"<tbody>{''.join(body)}</tbody></table>"
     )
@@ -268,16 +250,17 @@ def _memory(scene: dict) -> str:
     told = scene.get("told") or []
     progress = scene.get("progress") or {}
     waiting = None if not progress else progress.get("waiting_approval")
-    told_text = "、".join(told) if told else "（无）"
+    told_text = "、".join(pointer_name(item) for item in told) if told else "还没有"
     waiting_text = waiting or "（无）"
     return (
         f'<p class="muted">已经告诉过：{escape(told_text)}。还在等的批准：{escape(str(waiting_text))}。</p>'
     )
 
 
-def _trace(events: list[dict]) -> str:
+def _trace(events: list[dict], inbox: list[dict] | None = None) -> str:
     if not events:
         return '<p class="empty">这一场还没有醒来。</p>'
+    inbox = inbox or []
     chunks = []
     for index, event in enumerate(events, start=1):
         if event.get("kind") == "tick":
@@ -285,11 +268,11 @@ def _trace(events: list[dict]) -> str:
         elif event.get("kind") == "archive":
             chunks.append(_archive_event(index, event))
         else:
-            chunks.append(_wake(index, event))
+            chunks.append(_wake(index, event, {row.get("id"): row for row in inbox}))
     return "".join(chunks)
 
 
-def _wake(index: int, event: dict) -> str:
+def _wake(index: int, event: dict, inbox_by_id: dict | None = None) -> str:
     shape = str(event.get("shape") or "")
     outcome = str(event.get("outcome") or "")
     calls = int(event.get("model_calls") or 0)
@@ -312,15 +295,19 @@ def _wake(index: int, event: dict) -> str:
     if sandbox:
         attrs += f' data-runner="{escape(str(sandbox.get("runner") or ""), quote=True)}"'
         attrs += f' data-network="{escape(str(sandbox.get("network") or ""), quote=True)}"'
-    label = SHAPE_LABEL.get(shape, shape)
-    outcome_label = OUTCOME_LABEL.get(outcome, outcome)
+    shape_label = label(SHAPE, shape)
+    outcome_label = label(OUTCOME, outcome)
+    dealt = _dealt(event, inbox_by_id or {})
+    sent = "打药方案还没有送出。" if delivered == 0 else f"打药方案已经送出 {delivered} 条。"
     lines = [
         f"<article {attrs}>",
         f'<p><span class="muted">第 {index} 步</span> '
-        f'<span class="shape">{escape(label)}</span>'
-        f'<span class="calls" data-model-calls="{calls}">模型调用 {calls}</span></p>',
-        f"<p>结果：{escape(outcome_label)}。这一步结束时，宿主送达 {delivered} 条。</p>",
+        f'<span class="shape">{escape(shape_label)}</span>'
+        f'<span class="calls" data-model-calls="{calls}">叫了模型 {calls} 次</span></p>',
+        f"<p>结果：{escape(outcome_label)}。{escape(sent)}</p>",
     ]
+    if dealt:
+        lines.append(f"<p>这一轮处理的是：{escape(dealt)}</p>")
     if event.get("reason"):
         lines.append(f'<p class="muted">{escape(str(event["reason"]))}</p>')
     if event.get("detail") and event.get("detail") != event.get("reason"):
@@ -335,30 +322,41 @@ def _wake(index: int, event: dict) -> str:
     return "".join(lines)
 
 
+def _dealt(event: dict, inbox_by_id: dict) -> str:
+    bodies = []
+    for event_id in event.get("event_ids") or []:
+        row = inbox_by_id.get(event_id)
+        if row and row.get("body"):
+            bodies.append(str(row["body"]))
+    return "；".join(bodies)
+
+
 def _host_tool(tool: dict) -> str:
     return (
         f'<p data-where="host" data-tool="{escape(str(tool.get("name") or ""), quote=True)}">'
-        "宿主工具 "
-        f"{escape(str(tool.get('name') or ''))}："
+        "控制面里写好的兑药公式："
         f"用药 {escape(_text(tool.get('product_ml')))} 毫升，"
         f"兑水 {escape(_text(tool.get('water_l')))} 升"
         f"（{escape(_text(tool.get('area_mu')))} 亩，稀释 {escape(_text(tool.get('dilution')))} 倍）。"
-        "公式在仓库里，不进容器。</p>"
+        "这段公式可以事先看过，不放进临时容器。</p>"
     )
 
 
 def _sandbox(sandbox: dict) -> str:
     keys = [str(key) for key in sandbox.get("env_keys") or []]
     key_text = "、".join(keys) if keys else "（空）"
-    cred = "沙箱里出现了凭据。" if sandbox.get("credentials_present") else "沙箱里没有发送凭据，也没有模型密钥。"
-    runner = sandbox.get("runner") or ""
-    where = "这次用桩跑同一段脚本。" if runner == "stub" else "这次跑在容器里。"
+    cred = "临时容器里出现了不该有的凭据。" if sandbox.get("credentials_present") else "临时容器里没有发送凭据，也没有模型密钥。"
+    if sandbox.get("runner") == "stub":
+        ran = "这次没有启动真正的容器，只用同一段脚本、同一份只读档案在旁边算完。"
+    else:
+        ran = "这次是在临时容器里算的。"
     return (
-        "<p>模型写的脚本。"
-        f"{escape(where)}隔离边界是 docker run --rm --network none。"
-        f"执行器 {escape(_text(runner))}，网络 {escape(_text(sandbox.get('network')))}，档案只读。"
-        f"下雨 {escape(_text(sandbox.get('rainy_days')))} 天，累计 {escape(_text(sandbox.get('rain_mm')))} 毫米。"
-        f"环境变量：{escape(key_text)}。{escape(cred)}容器不发送。</p>"
+        "<p>模型当场写了一段脚本，用来数档案里的雨。"
+        f"{escape(ran)}"
+        "临时容器没有网络，只能读档案的副本，跑完就关掉。"
+        f"算出下雨 {escape(_text(sandbox.get('rainy_days')))} 天，累计 {escape(_text(sandbox.get('rain_mm')))} 毫米。"
+        f"它看见的环境只有：{escape(key_text)}。{escape(cred)}"
+        "把这句话告诉老张的是控制面，不是容器。</p>"
     )
 
 
@@ -368,8 +366,8 @@ def _archive_event(index: int, event: dict) -> str:
     return (
         f'<article class="archive" data-kind="archive" data-where="host" data-appended="{appended}">'
         f'<p><span class="muted">第 {index} 步</span> '
-        f'<span class="shape">archive · 宿主档案</span></p>'
-        f"<p>宿主{verb}天气档案 {escape(str(event.get('date') or ''))}。沙箱不负责记得昨天。</p>"
+        f'<span class="shape">天气档案</span></p>'
+        f"<p>控制面{verb} {escape(str(event.get('date') or ''))} 的天气。临时容器不负责记住昨天。</p>"
         "</article>"
     )
 
@@ -391,21 +389,21 @@ def _tick(index: int, event: dict) -> str:
         body = "".join(rows)
     return (
         f'<article class="tick" data-kind="tick">'
-        f'<p><span class="muted">第 {index} 步</span> <span class="shape">tick · 定时器</span></p>'
+        f'<p><span class="muted">第 {index} 步</span> <span class="shape">看一次定时提醒</span></p>'
         f"{body}</article>"
     )
 
 
 def _tick_label(item: dict) -> str:
     if item.get("archived"):
-        return "已到期，宿主写入天气档案，不进 inbox"
+        return "到点了。控制面把今天的天气记进档案，不另开一条待办"
     if item.get("fired"):
-        return "已到期，写入 inbox"
+        return "到点了。写成一条待办"
     if item.get("status") == "done":
-        return "已结束"
+        return "这次已经结束"
     if item.get("due"):
-        return "已到期，尚未写入"
-    return "未到期，不写入 inbox"
+        return "已经到点，还没有写成待办"
+    return "还没到点，先不动"
 
 
 def _timers(timers: list[dict]) -> str:
@@ -413,35 +411,48 @@ def _timers(timers: list[dict]) -> str:
         return '<p class="empty">没有定时器。</p>'
     rows = []
     for timer in timers:
-        phase = PHASE_LABEL.get(timer.get("phase"), timer.get("phase"))
+        phase = label(PHASE, timer.get("phase"))
         rows.append(
             "<tr>"
-            f"<td>{escape(str(phase))}</td>"
-            f"<td>{escape(str(timer.get('kind') or ''))}</td>"
+            f"<td>{escape(phase)}</td>"
+            f"<td>{escape(label(TIMER_KIND, timer.get('kind')))}</td>"
             f"<td>{escape(str(timer.get('due_at') or ''))}</td>"
             f"<td>{escape(str(timer.get('note') or ''))}</td>"
             "</tr>"
         )
     return (
-        "<table><thead><tr><th>现在</th><th>种类</th><th>到期</th><th>内容</th></tr></thead>"
+        "<table><thead><tr><th>现在</th><th>哪一种</th><th>到期时间</th><th>要看的事</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table>"
     )
 
 
 def _inbox(rows: list[dict]) -> str:
     if not rows:
-        return '<p class="empty">inbox 是空的。</p>'
+        return '<p class="empty">待办是空的。</p>'
+    user_times = [row.get("created_at") for row in rows if row.get("kind") == "user_message" and row.get("created_at")]
+    first_user = min(user_times) if user_times else None
     body = []
     for row in rows:
+        note = ""
+        if (
+            row.get("kind") == "user_message"
+            and first_user
+            and row.get("created_at")
+            and row["created_at"] > first_user
+        ):
+            note = "前一批已经领走之后才到，所以没有并进上一轮。"
+        text = escape(str(row.get("body") or ""))
+        if note:
+            text += f'<br><span class="muted">{escape(note)}</span>'
         body.append(
             "<tr>"
-            f"<td>{escape(str(row.get('status') or ''))}</td>"
-            f"<td>{escape(str(row.get('kind') or ''))}</td>"
-            f"<td>{escape(str(row.get('body') or ''))}</td>"
+            f"<td>{escape(label(STATUS, row.get('status')))}</td>"
+            f"<td>{escape(label(KIND, row.get('kind')))}</td>"
+            f"<td>{text}</td>"
             "</tr>"
         )
     return (
-        "<table><thead><tr><th>状态</th><th>种类</th><th>内容</th></tr></thead>"
+        "<table><thead><tr><th>状态</th><th>是什么</th><th>内容</th></tr></thead>"
         f"<tbody>{''.join(body)}</tbody></table>"
     )
 
@@ -453,7 +464,7 @@ def _outbox(scene: dict) -> str:
     pending = [item for item in sessions if item.get("status") == "awaiting_approval"]
     chunks = []
     if pending:
-        chunks.append("<p>还在等批准，宿主还没发。</p>")
+        chunks.append("<p>还在等老张点头，打药方案还没有发出去。</p>")
         for item in pending:
             pending_body = item.get("pending") or {}
             chunks.append(f"<p>{escape(str(pending_body.get('summary') or item.get('id')))}</p>")
@@ -471,7 +482,7 @@ def _outbox(scene: dict) -> str:
         for row in approvals:
             chunks.append(f"<li>{escape(str(row.get('body') or ''))}</li>")
         chunks.append("</ul>")
-    chunks.append(f"<p>宿主送达记录 {len(delivered)} 条。</p>")
+    chunks.append(f"<p>已经送出的打药方案 {len(delivered)} 条。</p>")
     if delivered:
         chunks.append("<ul>")
         for item in delivered:

@@ -23,6 +23,13 @@ from desk.worker import acquire, work_once
 from desk.world import write
 
 
+def test_crash_subprocess_follows_the_requested_mode():
+    from desk.scenarios import _mode_flag
+
+    assert _mode_flag("live") == "--live"
+    assert _mode_flag("stub") == "--stub"
+
+
 def test_burst(tmp_path: Path):
     report = scenario_burst(tmp_path / "burst", mode="stub")
     assert report == {"batched": 3, "messages": 2}

@@ -8,9 +8,9 @@ from pathlib import Path
 INSTRUCTIONS = """你只照料老张东边这一块番茄地、这一季番茄。不要写成植保百科。
 夜里降温和安全间隔，告诉过就不要再说。
 把打药方案发给老张必须调用 deliver_plan，然后等他批准。
-兑药用 calc_dosage，公式在宿主上。
-历史天气在宿主的档案里。要分析时写一段脚本交给 analyze_weather，不要自己记昨天的雨。
-发送不在沙箱里做。
+兑药用 calc_dosage，那是已经写好的公式。
+历史天气记在档案里。要分析时写一段脚本交给 analyze_weather，不要自己记昨天的雨。
+发送不要写进脚本里。
 记忆里只留指针，例如 forecast:某次预报、safety:某次打药。
 """
 

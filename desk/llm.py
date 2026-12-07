@@ -47,16 +47,20 @@ def stub_complete(messages: list[dict]) -> dict:
         for call in message.get("tool_calls") or []:
             called.append(call["function"]["name"])
 
-    if "批准结果：允许发送" in last_user:
+    if "老张点头，可以发送" in last_user:
         return _tool("reply_to_user", {"text": "方案已经发给你了。"}, len(called))
-    if "批准结果：拒绝" in last_user:
+    if "老张拒绝，不要发送" in last_user:
         return _tool("reply_to_user", {"text": "方案没有发出去。"}, len(called))
     if "提醒我一声" in last_user:
         return _tool("reply_to_user", {"text": "老张，今夜这块番茄地会降温，已经打上的药别再叠一遍。"}, len(called))
     if "这句送到就行" in last_user:
         return _tool("reply_to_user", {"text": "老张，明天先别打第二遍。"}, len(called))
-    if "单独回我" in last_user:
-        return _tool("reply_to_user", {"text": "这是下一轮，不是上一批。"}, len(called))
+    if "明天早上" in last_user and "进地" in last_user:
+        return _tool(
+            "reply_to_user",
+            {"text": "老张，明天早上先别进地打药。安全间隔还没过，叶子发黄也不要再加药。"},
+            len(called),
+        )
 
     if "这几天的雨" in last_user:
         if "analyze_weather" not in called:
@@ -67,8 +71,7 @@ def stub_complete(messages: list[dict]) -> dict:
             {
                 "text": (
                     f"老张，档案里 {numbers['days']} 天，下雨 {numbers['rainy_days']} 天，"
-                    f"累计 {numbers['rain_mm']} 毫米。"
-                    "这是宿主根据沙箱交回的结果说的，容器已经扔掉。"
+                    f"累计 {numbers['rain_mm']} 毫米。今天也有雨，先别进地。"
                 )
             },
             len(called),

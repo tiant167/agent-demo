@@ -20,7 +20,7 @@ from desk.store import new_id
 SYSTEM = """你只照料老张东边这一块番茄地、这一季番茄。不要写成植保百科。
 用工具：
 - look_plot 看地块、天气、上次打药
-- calc_dosage 用仓库里的公式算兑药，在宿主上算
+- calc_dosage 用已经写好的公式算兑药
 - analyze_weather 把你现写的 Python 放进短命容器，只读天气档案。不要在脚本里发送
 - deliver_plan 把方案发给老张；调用后这一轮结束，等批准，不要假装已经发出
 - reply_to_user 给老张一句
@@ -43,10 +43,10 @@ def _spec(name: str, description: str, properties: dict, required: list[str] | N
 
 TOOLS = [
     _spec("look_plot", "查看这块番茄地的现状。", {}),
-    _spec("calc_dosage", "按面积和稀释倍数计算用药量和兑水量。公式已经审过，在宿主上算。", {}),
+    _spec("calc_dosage", "按面积和稀释倍数计算用药量和兑水量。公式已经写好，在控制面里算。", {}),
     _spec(
         "analyze_weather",
-        "提交一段现写的 Python，在短命容器里只读天气档案。档案由宿主维护。脚本不能发送。",
+        "提交一段现写的 Python，放进临时容器，只读天气档案。档案由控制面维护。脚本不能发送。",
         {"source": {"type": "string"}},
         ["source"],
     ),
@@ -243,7 +243,7 @@ def _from_text(text: str, route: dict) -> dict:
 def _defer(session_id: str, key: str, args: dict, call_id: str) -> dict:
     approval_id = f"apr-{key}"
     text = args.get("text") or ""
-    summary = f"待批准：把打药方案发给老张。批准号 {approval_id}。{text}"
+    summary = f"等老张点头之后才发送。编号 {approval_id}。{text}"
     return {
         "outcome": "approval",
         "detail": summary,
@@ -274,7 +274,7 @@ def _host_tool(data_dir: Path, name: str, args: dict, state: dict, execute) -> d
         before = archive.export_text(data_dir)
         result = run_untrusted(source, before, execute=execute)
         if archive.export_text(data_dir) != before:
-            raise RuntimeError("沙箱改动了宿主上的天气档案")
+            raise RuntimeError("临时容器改动了控制面里的天气档案")
         state["sandbox"] = result
         return result
     return {"error": f"未知工具 {name}"}
